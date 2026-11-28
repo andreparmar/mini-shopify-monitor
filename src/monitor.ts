@@ -49,12 +49,31 @@ function matchesTargets(product: ShopifyProduct, variant: ShopifyVariant, target
   return false;
 }
 
+// Shopify rate-limits products.json per IP. Retrying fast into a 429 keeps the IP blocked,
+// so a 429 is surfaced as its own error and the store loop backs off instead.
+class RateLimitedError extends Error {
+  constructor(message: string, readonly retryAfterSec: number | null) {
+    super(message);
+  }
+}
+
+function parseRetryAfter(value: string | null): number | null {
+  if (!value) return null;
+  const secs = Number(value);
+  if (Number.isFinite(secs)) return Math.max(0, secs);
+  const at = Date.parse(value);
+  return Number.isNaN(at) ? null : Math.max(0, Math.round((at - Date.now()) / 1000));
+}
+
 async function fetchProducts(store: StoreConfig): Promise<ShopifyProduct[]> {
   const url = `${store.url}/products.json?limit=250`;
   const res = await fetch(url, {
     headers: { "User-Agent": "Mozilla/5.0 (compatible; restock-monitor/1.0)" },
   });
 
+  if (res.status === 429) {
+    throw new RateLimitedError(`${store.name}: products.json returned 429`, parseRetryAfter(res.headers.get("retry-after")));
+  }
   if (!res.ok) throw new Error(`${store.name}: products.json returned ${res.status}`);
 
   const data = (await res.json()) as ShopifyProductsResponse;
@@ -68,6 +87,7 @@ async function fetchWithRetry(store: StoreConfig): Promise<ShopifyProduct[]> {
     try {
       return await fetchProducts(store);
     } catch (err) {
+      if (err instanceof RateLimitedError) throw err; // never hammer a rate limit — the loop backs off
       lastErr = err;
       if (attempt < RETRY_DELAYS_MS.length) {
         const delay = RETRY_DELAYS_MS[attempt];
@@ -107,6 +127,9 @@ function buildStateMap(store: StoreConfig, products: ShopifyProduct[]): StateMap
 
   return map;
 }
+
+// Set by poll() when Shopify answered 429; read and cleared by the store loop.
+const lastRateLimit = new Map<string, number>();
 
 async function poll(
   config: MonitorConfig,
@@ -159,7 +182,12 @@ async function poll(
     saveState(store.name, currentState);
     return currentState;
   } catch (err) {
-    console.error(`[${store.name}][${timestamp}] Poll failed after retries:`, err);
+    if (err instanceof RateLimitedError) {
+      lastRateLimit.set(store.name, err.retryAfterSec ?? 0);
+      console.warn(`[${store.name}][${timestamp}] rate limited by Shopify (429)`);
+    } else {
+      console.error(`[${store.name}][${timestamp}] Poll failed after retries:`, err);
+    }
     return previousState;
   }
 }
@@ -177,13 +205,38 @@ async function runStore(config: MonitorConfig, store: StoreConfig, checkoutDetai
 
   state = await poll(config, store, checkoutDetails, state, isFirstRun);
 
-  if (isFirstRun) {
+  if (isFirstRun && Object.keys(state).length > 0) {
     console.log(`[${store.name}] Baseline set. Monitoring for changes...`);
   }
 
-  setInterval(async () => {
-    state = await poll(config, store, checkoutDetails, state, false);
-  }, intervalMs);
+  // Self-scheduling (not setInterval): the next poll starts only after this one finishes,
+  // so slow/retrying polls can never stack up and multiply requests.
+  let rateLimitedStreak = 0;
+  const next = () => {
+    let delay = intervalMs * (0.9 + Math.random() * 0.2); // ±10% so stores don't fire in lockstep
+    if (lastRateLimit.has(store.name)) {
+      rateLimitedStreak++;
+      const retryAfterMs = (lastRateLimit.get(store.name) ?? 0) * 1000;
+      lastRateLimit.delete(store.name);
+      // 60s, 120s, 240s ... capped at 10 min, or longer if Shopify asked for it.
+      delay = Math.max(retryAfterMs, Math.min(10 * 60_000, 60_000 * 2 ** (rateLimitedStreak - 1)));
+      console.warn(`[${store.name}] backing off ${Math.round(delay / 1000)}s after rate limit (${rateLimitedStreak}x)`);
+    } else {
+      rateLimitedStreak = 0;
+    }
+    setTimeout(async () => {
+      // Stay in silent-baseline mode until a baseline poll has actually succeeded. Otherwise
+      // a baseline lost to a 429 leaves state empty, and the first successful poll would
+      // alert on every in-stock variant as a "new drop".
+      const stillBaselining = Object.keys(state).length === 0;
+      state = await poll(config, store, checkoutDetails, state, stillBaselining);
+      if (stillBaselining && Object.keys(state).length > 0) {
+        console.log(`[${store.name}] Baseline set. Monitoring for changes...`);
+      }
+      next();
+    }, delay);
+  };
+  next();
 }
 
 async function main() {

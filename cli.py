@@ -1054,43 +1054,164 @@ def anf_menu(config):
 
 # ── Push to Railway ───────────────────────────────────────────────────────────
 
-def push_to_railway():
-    print()
+def git(*args):
+    return subprocess.run(["git", *args], capture_output=True, text=True, cwd=REPO_ROOT)
 
-    # Check if config.json has uncommitted changes
-    status = subprocess.run(
-        ["git", "status", "--porcelain", "config.json"],
+def railway_var_names():
+    """Names of variables set on Railway, or None if the Railway CLI can't be reached."""
+    r = subprocess.run(["railway", "variable", "list", "--kv"], capture_output=True, text=True, cwd=REPO_ROOT)
+    if r.returncode != 0:
+        return None
+    return {line.split("=", 1)[0] for line in r.stdout.splitlines() if "=" in line}
+
+# Files that may be dirty without affecting the deploy.
+PUSH_IGNORED = {"config.json", ".DS_Store", ".env"}
+
+def push_preflight():
+    """Checks everything before a deploy. Returns (ok, notes). Blocks on anything that could
+    break the server, leak private data, or silently deploy the wrong code."""
+    notes = []
+
+    branch = git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    if branch != "master":
+        print(f"  ✗ You're on branch '{branch}'. Railway deploys from master — switch to master first.")
+        return False, notes
+
+    if git("fetch", "-q", "origin", "master").returncode != 0:
+        print("  ✗ Couldn't reach GitHub (git fetch failed). Check your connection and try again.")
+        return False, notes
+    behind = int(git("rev-list", "--count", "HEAD..origin/master").stdout.strip() or 0)
+    if behind:
+        print(f"  ⚠ GitHub has {behind} newer commit(s) than your copy (e.g. code pushed from elsewhere).")
+        if not questionary.confirm("Pull them in first (safe rebase, keeps your config changes)?", default=True).ask():
+            print("  ✗ Not pushing — your copy is behind GitHub.")
+            return False, notes
+        pull = git("pull", "--rebase", "--autostash", "origin", "master")
+        if pull.returncode != 0:
+            git("rebase", "--abort")
+            print(f"  ✗ Pull hit a conflict — nothing was changed. Ask Claude to sort it out.\n{pull.stderr.strip()[:400]}")
+            return False, notes
+        print("  ✓ Pulled latest from GitHub")
+
+    check = subprocess.run(
+        ["npx", "--no-install", "ts-node", "--transpile-only", "-e", "require('./src/config').loadConfig()"],
         capture_output=True, text=True, cwd=REPO_ROOT,
     )
-    has_changes = bool(status.stdout.strip())
+    if check.returncode != 0:
+        err = check.stderr.strip().splitlines() or ["unknown error"]
+        msg = next((l.strip() for l in err if re.match(r"\s*Error: ", l)), err[-1].strip())
+        print(f"  ✗ config.json would crash the server on startup:\n    {msg}")
+        return False, notes
+    notes.append("config.json passes the server's startup check")
 
-    if has_changes:
-        msg = questionary.text(
-            "Commit message:", default="Update monitor config"
-        ).ask()
+    text = open(CONFIG_PATH).read()
+    env = read_env_file()
+    private = []
+    if re.search(r"discord(?:app)?\.com/api/webhooks/\d+/", text):
+        private.append("a Discord webhook URL")
+    if re.search(r'"(latitude|longitude)"\s*:', text):
+        private.append("map coordinates")
+    for key in ("ANF_STORE_LOCATION", "ANF_STORE_ZIP"):
+        val = env.get(key, "").strip()
+        if val and val in text:
+            private.append(f"your {key}")
+    if private:
+        print(f"  ✗ config.json contains {', '.join(private)} — the GitHub repo is PUBLIC. Not pushing.")
+        print("    Secrets/location belong in .env + Railway (the CLI store/Discord setup does this).")
+        return False, notes
+    notes.append("no webhooks, coordinates or zip in config.json")
+
+    dirty = []
+    for line in git("status", "--porcelain").stdout.splitlines():
+        path = line[3:].strip().strip('"')
+        if path in PUSH_IGNORED or path.startswith(("data/", "node_modules", "dist/")):
+            continue
+        dirty.append(line.strip())
+    if dirty:
+        print("  ⚠ These changes are NOT committed and will NOT deploy (this push only sends config.json):")
+        for d in dirty[:15]:
+            print(f"      {d}")
+        print("    If you meant to ship code changes, ask Claude to commit them first.")
+        if not questionary.confirm("Push config.json only anyway?", default=False).ask():
+            print("  ✗ Not pushing.")
+            return False, notes
+
+    config = json.loads(text)
+    needed = {"NTFY_TOPIC"}
+    anf = config.get("anf", {})
+    for w in anf.get("watches", []):
+        needed.update(f"DISCORD_WEBHOOK_{l}" for l in w.get("discord", []))
+        if w.get("stores"):
+            needed.add("ANF_STORE_LOCATION")
+    names = railway_var_names()
+    if names is None:
+        print("  ⚠ Couldn't read Railway variables (railway CLI not logged in/linked) — skipping that check.")
+    else:
+        missing = sorted(needed - names)
+        if "NTFY_TOPIC" in missing:
+            print("  ✗ NTFY_TOPIC isn't set on Railway — the server would refuse to start. Set it first.")
+            return False, notes
+        fixable = {k: env[k] for k in missing if env.get(k)}
+        if "ANF_STORE_LOCATION" in fixable and env.get("ANF_STORE_LOCATION_LABEL"):
+            fixable["ANF_STORE_LOCATION_LABEL"] = env["ANF_STORE_LOCATION_LABEL"]
+        if fixable:
+            print(f"  ⚠ Railway is missing {', '.join(k for k in missing if k in fixable)} (found in your .env).")
+            sync_env_to_railway(fixable, "the missing settings")
+            names = railway_var_names() or names
+        still = sorted(needed - names)
+        if still:
+            print(f"  ⚠ Still missing on Railway: {', '.join(still)} — those alerts/checks will be OFF on the server.")
+            if not questionary.confirm("Push anyway?", default=False).ask():
+                print("  ✗ Not pushing.")
+                return False, notes
+        else:
+            notes.append("all needed settings exist on Railway")
+    return True, notes
+
+def push_to_railway():
+    print("\n  Checking everything before deploying...")
+    ok, notes = push_preflight()
+    if not ok:
+        return
+    for n in notes:
+        print(f"  ✓ {n}")
+
+    config_changed = bool(git("status", "--porcelain", "config.json").stdout.strip())
+    ahead = int(git("rev-list", "--count", "origin/master..HEAD").stdout.strip() or 0)
+    if not config_changed and ahead == 0:
+        print("  Nothing new to deploy — GitHub/Railway already have this exact version.")
+        return
+
+    print("\n  About to deploy:")
+    if config_changed:
+        print("    • config.json changes:")
+        for line in git("diff", "--stat", "config.json").stdout.strip().splitlines():
+            print(f"        {line}")
+    if ahead:
+        print(f"    • {ahead} already-committed change(s):")
+        for line in git("log", "--oneline", "origin/master..HEAD").stdout.strip().splitlines():
+            print(f"        {line}")
+    if not questionary.confirm("Push to GitHub master now? (Railway redeploys automatically)", default=True).ask():
+        print("  Cancelled — nothing pushed.")
+        return
+
+    if config_changed:
+        msg = questionary.text("Commit message:", default="Update monitor config").ask()
         if not msg:
+            print("  Cancelled — nothing pushed.")
             return
-
-        subprocess.run(["git", "add", "config.json"], cwd=REPO_ROOT)
-        commit = subprocess.run(
-            ["git", "commit", "-m", msg],
-            capture_output=True, text=True, cwd=REPO_ROOT,
-        )
+        git("add", "config.json")
+        commit = git("commit", "-m", msg)
         if commit.returncode != 0:
             print(f"  ✗ Commit failed:\n{commit.stderr.strip()}")
             return
         print(f"  ✓ Committed: {msg}")
-    else:
-        print("  config.json unchanged — pushing existing commits")
 
-    push = subprocess.run(
-        ["git", "push", "origin", "master"],
-        capture_output=True, text=True, cwd=REPO_ROOT,
-    )
+    push = git("push", "origin", "master")  # never --force
     if push.returncode == 0:
-        print("  ✓ Pushed — Railway is redeploying")
+        print("  ✓ Pushed — Railway is redeploying (watch it with: railway logs)")
     else:
-        print(f"  ✗ Push failed:\n{push.stderr.strip()}")
+        print(f"  ✗ Push failed — nothing deployed:\n{push.stderr.strip()[:500]}")
 
 
 # ── Main loop ─────────────────────────────────────────────────────────────────
