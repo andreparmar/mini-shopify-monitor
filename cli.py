@@ -1030,8 +1030,8 @@ def edit_anf_account(config):
     print("  The server signs in as you and adds restocks to YOUR bag; you open the alert and check out.")
     action = questionary.select(
         "Account:",
-        choices=["Set email + password", "Test sign-in (changes nothing)", "Test add-to-bag (adds + removes a cheap tee)",
-                 "Sync account to Railway", "Remove account", "← Back"],
+        choices=["Set email + password", "Turn auto-cart on/off for a watch", "Test sign-in (changes nothing)",
+                 "Test add-to-bag (adds + removes a cheap tee)", "Sync account to Railway", "Remove account", "← Back"],
     ).ask()
     if not action or action == "← Back":
         return
@@ -1050,8 +1050,12 @@ def edit_anf_account(config):
         write_env_file({"ANF_EMAIL": email.strip(), "ANF_PASSWORD": password})
         if check_anf_account():
             sync_env_to_railway({"ANF_EMAIL": email.strip(), "ANF_PASSWORD": password}, "your A&F sign-in")
+            if not any(w.get("autoCart") for w in anf_config(config)["watches"]):
+                edit_anf_auto_cart(config)
         else:
             print("  Saved locally, NOT synced — fix the sign-in first (wrong details would make the server stop auto-cart).")
+    elif action == "Turn auto-cart on/off for a watch":
+        edit_anf_auto_cart(config)
     elif action == "Test sign-in (changes nothing)":
         if check_anf_account():
             print("  ✓ Sign-in works")
