@@ -264,10 +264,12 @@ export class AnfAccount {
 
   // Confirms the session is signed in (re-signing in if A&F dropped it). Must pass before
   // any add: adding while signed out would put the item in an invisible guest bag here.
-  async ensureSignedIn(): Promise<void> {
-    if (await this.isSignedIn().catch(() => false)) return;
+  // Returns true if it had to sign in again (A&F had dropped the session).
+  async ensureSignedIn(): Promise<boolean> {
+    if (await this.isSignedIn().catch(() => false)) return false;
     await this.signIn();
     if (!(await this.isSignedIn())) throw new Error("signed in, but A&F still reports this session as signed out");
+    return true;
   }
 
   async bag(): Promise<AnfBagLine[]> {

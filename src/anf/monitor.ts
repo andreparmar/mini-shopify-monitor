@@ -234,7 +234,10 @@ export async function autoCart(
 // account); blocks/network errors back off and retry.
 async function startAccount(config: AnfConfig): Promise<{ account: AnfAccount | null; reason: () => string }> {
   const wanted = config.watches.filter((w) => w.autoCart);
-  if (wanted.length === 0) return { account: null, reason: () => "auto-cart is off for this watch" };
+  if (wanted.length === 0) {
+    console.log("[anf][account] auto-cart off — no watch has it on (cli.py → A&F watches → Auto-cart for a watch)");
+    return { account: null, reason: () => "auto-cart is off for this watch" };
+  }
 
   const creds = readAccountCredentials();
   if (!creds) {
@@ -249,11 +252,14 @@ async function startAccount(config: AnfConfig): Promise<{ account: AnfAccount | 
   let announced = false;
   const check = async () => {
     try {
-      await account.ensureSignedIn();
+      const reSignedIn = await account.ensureSignedIn();
       if (failures >= 2) await safeHealthAlert("A&F auto-cart recovered", "Signed in to your A&F account again — restocks will be added to your bag.");
       if (failures > 0 || !announced) {
         console.log(`[anf][account] signed in (account ${account.userId}) — auto-cart on for ${wanted.length} watch(es)`);
         announced = true;
+      } else {
+        const what = reSignedIn ? "A&F had dropped the session — signed in again" : "still signed in";
+        console.log(`[anf][account] ${what} — next check in ~${Math.round(ACCOUNT_CHECK_MS / 60_000)} min`);
       }
       failures = 0;
       setTimeout(check, jitter(ACCOUNT_CHECK_MS));
