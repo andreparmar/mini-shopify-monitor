@@ -1,0 +1,335 @@
+{
+ "data": {
+  "storeLocatorSearch": {
+   "stores": [
+    {
+     "id": "10974",
+     "storeNumber": "10974",
+     "name": "Brandon Exchange",
+     "brand": "anf",
+     "storeBrand": "anf",
+     "storeBrandLogo": "anf-stacked",
+     "address": {
+      "street": "421 Brandon Town Center",
+      "city": "Brandon",
+      "state": "FL",
+      "province": "FL",
+      "postalCode": "33511",
+      "country": "US",
+      "__typename": "StoreAddress"
+     },
+     "distance": 10.0,
+     "distanceUOM": "SMI",
+     "phone": null,
+     "geoPosition": {
+      "latitude": 27.93316,
+      "longitude": -82.32515,
+      "__typename": "GeoPosition"
+     },
+     "operatingHours": [],
+     "specialMessages": [],
+     "shopByLinks": [],
+     "storeMessage": null,
+     "mapAndHoursUrl": "https://www.google.com/maps/search/Abercrombie+%2526+Fitch/@27.93316,-82.32515,16z/",
+     "inventoryAvailability": [
+      {
+       "unitOfMeasure": "C62",
+       "availableQuantity": 2,
+       "sku": "665162274",
+       "inventoryStatus": "Available",
+       "storeNumber": "10974",
+       "availabilityDateTime": "2026-11-28 14:31:13.904",
+       "availabilityDateTimeFmt": "Today",
+       "__typename": "InventoryAvailability"
+      }
+     ],
+     "displayFisMessage": true,
+     "displayPopinsMessage": true,
+     "textAttributes": {
+      "viewStoreHoursLabel": {
+       "key": "viewStoreHours",
+       "value": "View Store Hours",
+       "__typename": "TextPair"
+      },
+      "shopThisStoreLabel": {
+       "key": "shopThisStore",
+       "value": "Shop This Store",
+       "__typename": "TextPair"
+      },
+      "selectStoreLabel": {
+       "key": "selectStore",
+       "value": "Select Store",
+       "__typename": "TextPair"
+      },
+      "__typename": "StoreLocatorTextAttributes"
+     },
+     "__typename": "PhysicalStore"
+    },
+    {
+     "id": "11409",
+     "storeNumber": "11409",
+     "name": "International Plaza",
+     "brand": "anf",
+     "storeBrand": "anf",
+     "storeBrandLogo": "anf-stacked",
+     "address": {
+      "street": "2223 N. Westshore Blvd",
+      "city": "Tampa",
+      "state": "FL",
+      "province": "FL",
+      "postalCode": "33607",
+      "country": "US",
+      "__typename": "StoreAddress"
+     },
+     "distance": 20.0,
+     "distanceUOM": "SMI",
+     "phone": null,
+     "geoPosition": {
+      "latitude": 27.96266,
+      "longitude": -82.52048,
+      "__typename": "GeoPosition"
+     },
+     "operatingHours": [],
+     "specialMessages": [],
+     "shopByLinks": [],
+     "storeMessage": null,
+     "mapAndHoursUrl": "https://www.google.com/maps/search/Abercrombie+%2526+Fitch/@27.96266,-82.52048,16z/",
+     "inventoryAvailability": [
+      {
+       "unitOfMeasure": "C62",
+       "availableQuantity": 38,
+       "sku": "665162274",
+       "inventoryStatus": "Available",
+       "storeNumber": "11409",
+       "availabilityDateTime": "2026-11-28 14:31:13.904",
+       "availabilityDateTimeFmt": "Today",
+       "__typename": "InventoryAvailability"
+      }
+     ],
+     "displayFisMessage": true,
+     "displayPopinsMessage": true,
+     "textAttributes": {
+      "viewStoreHoursLabel": {
+       "key": "viewStoreHours",
+       "value": "View Store Hours",
+       "__typename": "TextPair"
+      },
+      "shopThisStoreLabel": {
+       "key": "shopThisStore",
+       "value": "Shop This Store",
+       "__typename": "TextPair"
+      },
+      "selectStoreLabel": {
+       "key": "selectStore",
+       "value": "Select Store",
+       "__typename": "TextPair"
+      },
+      "__typename": "StoreLocatorTextAttributes"
+     },
+     "__typename": "PhysicalStore"
+    },
+    {
+     "id": "11419",
+     "storeNumber": "11419",
+     "name": "The Mall At Millenia",
+     "brand": "anf",
+     "storeBrand": "anf",
+     "storeBrandLogo": "anf-stacked",
+     "address": {
+      "street": "4200 Conroy Road, Suite 196",
+      "city": "Orlando",
+      "state": "FL",
+      "province": "FL",
+      "postalCode": "32839",
+      "country": "US",
+      "__typename": "StoreAddress"
+     },
+     "distance": 30.0,
+     "distanceUOM": "SMI",
+     "phone": null,
+     "geoPosition": {
+      "latitude": 28.48493,
+      "longitude": -81.42993,
+      "__typename": "GeoPosition"
+     },
+     "operatingHours": [],
+     "specialMessages": [],
+     "shopByLinks": [],
+     "storeMessage": null,
+     "mapAndHoursUrl": "https://www.google.com/maps/search/Abercrombie+%2526+Fitch/@28.48493,-81.42993,16z/",
+     "inventoryAvailability": [
+      {
+       "unitOfMeasure": "C62",
+       "availableQuantity": 51,
+       "sku": "665162274",
+       "inventoryStatus": "Available",
+       "storeNumber": "11419",
+       "availabilityDateTime": "2026-11-28 14:31:13.904",
+       "availabilityDateTimeFmt": "Today",
+       "__typename": "InventoryAvailability"
+      }
+     ],
+     "displayFisMessage": true,
+     "displayPopinsMessage": true,
+     "textAttributes": {
+      "viewStoreHoursLabel": {
+       "key": "viewStoreHours",
+       "value": "View Store Hours",
+       "__typename": "TextPair"
+      },
+      "shopThisStoreLabel": {
+       "key": "shopThisStore",
+       "value": "Shop This Store",
+       "__typename": "TextPair"
+      },
+      "selectStoreLabel": {
+       "key": "selectStore",
+       "value": "Select Store",
+       "__typename": "TextPair"
+      },
+      "__typename": "StoreLocatorTextAttributes"
+     },
+     "__typename": "PhysicalStore"
+    },
+    {
+     "id": "12563",
+     "storeNumber": "12563",
+     "name": "Ellenton Premium Outlets",
+     "brand": "anf",
+     "storeBrand": "anf",
+     "storeBrandLogo": "anf-stacked",
+     "address": {
+      "street": "5613 Factory Shops Blvd",
+      "city": "Ellenton",
+      "state": "FL",
+      "province": "FL",
+      "postalCode": "34222",
+      "country": "US",
+      "__typename": "StoreAddress"
+     },
+     "distance": 40.0,
+     "distanceUOM": "SMI",
+     "phone": null,
+     "geoPosition": {
+      "latitude": 27.53425,
+      "longitude": -82.50669,
+      "__typename": "GeoPosition"
+     },
+     "operatingHours": [],
+     "specialMessages": [],
+     "shopByLinks": [],
+     "storeMessage": null,
+     "mapAndHoursUrl": "https://www.google.com/maps/search/Abercrombie+%2526+Fitch/@27.53425,-82.50669,16z/",
+     "inventoryAvailability": [
+      {
+       "unitOfMeasure": "C62",
+       "availableQuantity": 4,
+       "sku": "665162274",
+       "inventoryStatus": "Available",
+       "storeNumber": "12563",
+       "availabilityDateTime": "2026-11-28 14:31:13.904",
+       "availabilityDateTimeFmt": "Today",
+       "__typename": "InventoryAvailability"
+      }
+     ],
+     "displayFisMessage": true,
+     "displayPopinsMessage": true,
+     "textAttributes": {
+      "viewStoreHoursLabel": {
+       "key": "viewStoreHours",
+       "value": "View Store Hours",
+       "__typename": "TextPair"
+      },
+      "shopThisStoreLabel": {
+       "key": "shopThisStore",
+       "value": "Shop This Store",
+       "__typename": "TextPair"
+      },
+      "selectStoreLabel": {
+       "key": "selectStore",
+       "value": "Select Store",
+       "__typename": "TextPair"
+      },
+      "__typename": "StoreLocatorTextAttributes"
+     },
+     "__typename": "PhysicalStore"
+    },
+    {
+     "id": "11638",
+     "storeNumber": "11638",
+     "name": "The Mall At University Town Center",
+     "brand": "anf",
+     "storeBrand": "anf",
+     "storeBrandLogo": "anf-stacked",
+     "address": {
+      "street": "140 University Town Center Dr",
+      "city": "Sarasota",
+      "state": "FL",
+      "province": "FL",
+      "postalCode": "34243",
+      "country": "US",
+      "__typename": "StoreAddress"
+     },
+     "distance": 50.0,
+     "distanceUOM": "SMI",
+     "phone": null,
+     "geoPosition": {
+      "latitude": 27.3845,
+      "longitude": -82.4534,
+      "__typename": "GeoPosition"
+     },
+     "operatingHours": [],
+     "specialMessages": [],
+     "shopByLinks": [],
+     "storeMessage": null,
+     "mapAndHoursUrl": "https://www.google.com/maps/search/Abercrombie+%2526+Fitch/@27.3845,-82.4534,16z/",
+     "inventoryAvailability": [
+      {
+       "unitOfMeasure": "C62",
+       "availableQuantity": 11,
+       "sku": "665162274",
+       "inventoryStatus": "Available",
+       "storeNumber": "11638",
+       "availabilityDateTime": "2026-11-28 14:31:13.904",
+       "availabilityDateTimeFmt": "Today",
+       "__typename": "InventoryAvailability"
+      }
+     ],
+     "displayFisMessage": true,
+     "displayPopinsMessage": true,
+     "textAttributes": {
+      "viewStoreHoursLabel": {
+       "key": "viewStoreHours",
+       "value": "View Store Hours",
+       "__typename": "TextPair"
+      },
+      "shopThisStoreLabel": {
+       "key": "shopThisStore",
+       "value": "Shop This Store",
+       "__typename": "TextPair"
+      },
+      "selectStoreLabel": {
+       "key": "selectStore",
+       "value": "Select Store",
+       "__typename": "TextPair"
+      },
+      "__typename": "StoreLocatorTextAttributes"
+     },
+     "__typename": "PhysicalStore"
+    }
+   ],
+   "searchMetadata": {
+    "totalResults": 5,
+    "radius": 75,
+    "radiusUOM": "SMI",
+    "searchCenter": {
+     "latitude": 0,
+     "longitude": 0,
+     "__typename": "GeoPosition"
+    },
+    "__typename": "StoreLocatorSearchMetadata"
+   },
+   "__typename": "StoreLocatorSearchResponse"
+  }
+ }
+}

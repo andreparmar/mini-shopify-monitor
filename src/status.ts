@@ -41,6 +41,23 @@ function main() {
     }
     console.log();
   }
+
+  const anf = config.anf;
+  if (anf && anf.watches.length > 0) {
+    console.log(`  Abercrombie & Fitch — online every ~${anf.intervalSeconds}s, in-store every ~${anf.storeIntervalSeconds ?? 120}s`);
+    for (const w of anf.watches) {
+      const sizes = w.sizeLabels?.length
+        ? w.sizeLabels.join(", ")
+        : `${w.sizes.length ? w.sizes.join("/") : "all sizes"}${w.lengths.length ? ` × ${w.lengths.join("/")}` : ""}`;
+      console.log(`    • ${w.name}  [${sizes}]  (product ${w.productId})`);
+      if (w.discord?.length) console.log(`        Discord: ${w.discord.map((d) => `DISCORD_WEBHOOK_${d}`).join(", ")}`);
+      if (w.stores) {
+        const names = w.stores.storeNumbers.map((n) => w.stores!.storeNames?.[n] ?? `#${n}`);
+        console.log(`        in-store: ${names.length ? names.join(", ") : `all stores within ${w.stores.radiusMiles} mi`} (center: ANF_STORE_LOCATION)`);
+      }
+    }
+    console.log();
+  }
 }
 
 main();

@@ -1,5 +1,7 @@
 import { buildPlainCartUrl, buildPrefilledCartUrl } from "./cartLinks";
 import type { CartLinksConfig, CheckoutDetails, VariantState } from "./types";
+import type { AnfColorway, AnfSku } from "./anf/types";
+import type { AnfStoreStock } from "./anf/stores";
 
 const NTFY_TOPIC = process.env.NTFY_TOPIC!;
 const NTFY_BASE = "https://ntfy.sh";
@@ -19,7 +21,7 @@ function sleep(ms: number): Promise<void> {
 // A failed restock alert can't be retried on the next poll — the variant's state
 // is already marked available by then — so this send gets its own short retry
 // window to ride out transient network blips reaching ntfy.sh.
-async function postWithRetry(url: string, init: RequestInit): Promise<Response> {
+export async function postWithRetry(url: string, init: RequestInit): Promise<Response> {
   let lastErr: unknown;
 
   for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
@@ -103,4 +105,333 @@ export async function sendRestockAlert(
   });
 
   console.log(`[${eventLabel} SENT]${hat ? " [HAT]" : ""} ${variant.productTitle} — ${variant.variantTitle} (${stockLine})`);
+}
+
+// ── Abercrombie & Fitch ───────────────────────────────────────────────────────
+//
+// A&F alerts use ntfy's JSON publish API rather than headers: header values must be
+// byte strings, so a product name containing "’" makes fetch throw and "é" arrives
+// garbled. JSON carries everything as UTF-8.
+
+interface NtfyJsonMessage {
+  topic: string;
+  title: string;
+  message: string;
+  priority: 1 | 2 | 3 | 4 | 5;
+  tags: string[];
+  click?: string;
+  attach?: string;
+  filename?: string;
+  actions?: Array<{ action: "view"; label: string; url: string; clear?: boolean }>;
+}
+
+async function publishJson(msg: Omit<NtfyJsonMessage, "topic">): Promise<void> {
+  await postWithRetry(NTFY_BASE, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ topic: NTFY_TOPIC, ...msg }),
+  });
+}
+
+function slugify(s: string): string {
+  return s.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "product";
+}
+
+export function anfSizeLabel(sku: AnfSku): string {
+  return sku.length ? `${sku.size} × ${sku.length}` : sku.size;
+}
+
+export function buildAnfPriceLine(sku: AnfSku | undefined): string {
+  if (!sku) return "";
+  const parts = [sku.originalPrice ? `${sku.price} (was ${sku.originalPrice})` : sku.price];
+  if (sku.memberPrice) parts.push(`Member ${sku.memberPrice}${sku.memberLabel ? ` — ${sku.memberLabel}` : ""}`);
+  return parts.filter(Boolean).join(" · ");
+}
+
+// Your own logged-in phone session: after tapping into the product and adding to bag,
+// these jump straight to the bag / checkout. (A&F has no add-to-cart link — adding is a
+// POST — so a notification can't pre-fill the bag the way a Shopify cart permalink does.)
+export const ANF_BAG_URL = "https://www.abercrombie.com/shop/OrderItemDisplayView?storeId=10051&catalogId=10901&langId=-1&orderStatus=P";
+export const ANF_CHECKOUT_URL = "https://www.abercrombie.com/shop/OrderCheckoutDisplayView?storeId=10051&catalogId=10901&langId=-1&usePURXCheckout=E";
+
+function titleCase(s: string): string {
+  return s.replace(/\b([a-z])/g, (m) => m.toUpperCase());
+}
+
+export function anfSizeName(sku: AnfSku): string {
+  return sku.length ? `${sku.size} ${sku.length}` : sku.size;
+}
+
+// "The Mall At Millenia" + Orlando -> "Mall at Millenia, Orlando"; "Brandon Exchange" stays.
+export function anfStoreName(st: AnfStoreStock): string {
+  const name = st.name.replace(/^The\s+/i, "").replace(/\bAt\b/g, "at");
+  return st.city && !name.toLowerCase().includes(st.city.toLowerCase()) ? `${name}, ${st.city}` : name;
+}
+
+function priceShort(sku: AnfSku | undefined): string {
+  if (!sku) return "";
+  const extras = [sku.originalPrice ? `was ${sku.originalPrice}` : "", sku.memberPrice ? `member ${sku.memberPrice}` : ""].filter(Boolean);
+  return extras.length ? `${sku.price} (${extras.join(", ")})` : sku.price;
+}
+
+function onlineText(s: AnfSku): string {
+  if (!s.available) return "sold out";
+  return s.orderNote ?? String(s.inventory);
+}
+
+// "XS, S, M, XXL Regular · M, L, XL, XXL Tall" — groups sizes by length, keeps site order.
+function compactSizes(skus: AnfSku[]): string {
+  const byLength = new Map<string, string[]>();
+  for (const s of skus) {
+    const key = s.length ?? "";
+    byLength.set(key, [...(byLength.get(key) ?? []), s.size]);
+  }
+  return [...byLength].map(([len, sizes]) => `${sizes.join(", ")}${len ? ` ${len}` : ""}`).join(" · ");
+}
+
+export type AnfAlertKind = "RESTOCK" | "IN STOCK" | "IN STORE";
+
+// "Clean list" layout (chosen 2026-11-28):
+//   RESTOCK · Classic Essential Tee
+//   L Regular · Black · $19 (member $14.25)
+//
+//   🛒 Online — 412
+//   🏬 In stores — 106 across 5
+//      Brandon Exchange — 2 · 24 mi
+//      International Plaza, Tampa — 38 · 35 mi
+//
+//   #124-5787-00798-900
+export function buildAnfRestockMessage(
+  colorway: AnfColorway,
+  skus: AnfSku[],
+  kind: AnfAlertKind | boolean,
+  titlePrefix = "",
+  stores?: AnfStoreStock[]
+): Omit<NtfyJsonMessage, "topic"> {
+  const event: AnfAlertKind = typeof kind === "boolean" ? (kind ? "IN STOCK" : "RESTOCK") : kind;
+  const multi = skus.length > 1;
+  const lines: string[] = [];
+  const IND = "   ";
+
+  // Header: the size goes up front only when there's exactly one; with several, each
+  // size gets its own line below.
+  lines.push([multi ? "" : anfSizeName(skus[0]), titleCase(colorway.color), priceShort(skus[0])].filter(Boolean).join(" · "));
+  lines.push("");
+
+  if (!multi) {
+    lines.push(`🛒 Online — ${onlineText(skus[0])}`);
+  } else {
+    const inStock = skus.filter((s) => s.available);
+    if (inStock.length === 0) {
+      lines.push("🛒 Online — all sold out");
+    } else {
+      lines.push("🛒 Online");
+      lines.push(...inStock.map((s) => `${IND}${anfSizeName(s)} — ${onlineText(s)}`));
+      const soldOut = skus.filter((s) => !s.available);
+      if (soldOut.length) lines.push(`${IND}Sold out: ${compactSizes(soldOut)}`);
+    }
+  }
+
+  if (stores) {
+    const rows = [...stores]
+      .sort((a, b) => a.distanceMiles - b.distanceMiles)
+      .map((st) => ({
+        st,
+        per: skus
+          .map((sku) => ({ sku, qty: st.stock.find((x) => x.shortSku === sku.shortSku)?.quantity ?? 0 }))
+          .filter((x) => x.qty > 0),
+      }))
+      .filter((r) => r.per.length > 0);
+    const total = rows.reduce((a, r) => a + r.per.reduce((b, x) => b + x.qty, 0), 0);
+    lines.push(rows.length ? `🏬 In stores — ${total} across ${rows.length}` : "🏬 In stores — none at your stores");
+    for (const { st, per } of rows) {
+      const miles = `${Math.round(st.distanceMiles)} mi`;
+      if (!multi) {
+        lines.push(`${IND}${anfStoreName(st)} — ${per[0].qty} · ${miles}`);
+      } else {
+        lines.push(`${IND}${anfStoreName(st)} · ${miles}`);
+        lines.push(...per.map((x) => `${IND}${IND}${anfSizeName(x.sku)} — ${x.qty}`));
+      }
+    }
+  }
+
+  // Same item # A&F prints on the product page — confirms it's truly the item.
+  const itemNo = colorway.kicId.replace(/^KIC_/, "");
+  if (itemNo) lines.push("", `#${itemNo}`);
+
+  const msg: Omit<NtfyJsonMessage, "topic"> = {
+    title: `${titlePrefix}${event} · ${colorway.name}`,
+    message: lines.join("\n"),
+    priority: 5,
+    tags: ["rotating_light", "shirt"],
+    click: colorway.pdpUrl,
+    actions: [
+      { action: "view", label: "Open product", url: colorway.pdpUrl },
+      { action: "view", label: "Bag", url: ANF_BAG_URL },
+      { action: "view", label: "Checkout", url: ANF_CHECKOUT_URL },
+    ],
+  };
+  if (colorway.imageUrl) {
+    msg.attach = colorway.imageUrl;
+    msg.filename = `${slugify(colorway.name)}.jpg`;
+  }
+  return msg;
+}
+
+// ── Discord ──────────────────────────────────────────────────────────────────
+
+export interface AnfDiscordOptions {
+  labels: string[]; // resolved to env DISCORD_WEBHOOK_<LABEL>
+  username?: string;
+  avatarUrl?: string;
+  allSkus?: AnfSku[]; // every size of the colorway, for "Sizes in Stock"
+}
+
+const DISCORD_FIELD_MAX = 1024;
+const KIND_COLOR: Record<AnfAlertKind, number> = { RESTOCK: 0x2ecc71, "IN STOCK": 0x2ecc71, "IN STORE": 0x3498db };
+const missingWebhookWarned = new Set<string>();
+
+function discordSize(s: AnfSku): string {
+  return s.length ? `${s.size}, ${s.length}` : s.size; // "L, Regular"
+}
+
+function clampField(lines: string[], empty: string): string {
+  let out = "";
+  for (const line of lines) {
+    const next = out ? `${out}\n${line}` : line;
+    if (next.length > DISCORD_FIELD_MAX - 2) return `${out}\n…`;
+    out = next;
+  }
+  return out || empty;
+}
+
+// Embed layout from the owner's template (2026-11-28): author, product title linking to the
+// product, thumbnail, Online Stock / Instore Stock / Sizes in Stock, footer + timestamp.
+export function buildAnfDiscordPayload(
+  colorway: AnfColorway,
+  skus: AnfSku[],
+  kind: AnfAlertKind,
+  stores: AnfStoreStock[] | undefined,
+  opts: Omit<AnfDiscordOptions, "labels">,
+  now = new Date(),
+  titlePrefix = ""
+): Record<string, unknown> {
+  const url = colorway.pdpUrl;
+  const isKids = url.includes("/kids/");
+  const prefix = !isKids && colorway.gender === "M" ? "Men's " : !isKids && colorway.gender === "F" ? "Women's " : "";
+
+  const onlineIn = skus.filter((s) => s.available).map((s) => `[${discordSize(s)}](${url}) - ${s.orderNote ?? `${s.inventory} units`}`);
+  const onlineOut = skus.filter((s) => !s.available);
+  const onlineLines = [...onlineIn, ...(onlineOut.length ? [`Sold out: ${compactSizes(onlineOut)}`] : [])];
+
+  const fields: Array<{ name: string; value: string; inline: boolean }> = [
+    { name: "Online Stock", value: clampField(onlineLines, "Sold out"), inline: false },
+  ];
+
+  if (stores) {
+    const storeLines: string[] = [];
+    for (const st of [...stores].sort((a, b) => a.distanceMiles - b.distanceMiles)) {
+      for (const sku of skus) {
+        const qty = st.stock.find((x) => x.shortSku === sku.shortSku)?.quantity ?? 0;
+        if (qty > 0) storeLines.push(`**${anfStoreName(st)}** - ${discordSize(sku)} - ${qty} Available`);
+      }
+    }
+    fields.push({ name: "Instore Stock", value: clampField(storeLines, "None at your stores"), inline: false });
+  }
+
+  const everySize = opts.allSkus?.length ? opts.allSkus : skus;
+  const inStockAnywhere = everySize.filter((s) => s.available).map((s) => `[${discordSize(s)}](${url})`);
+  fields.push({ name: "Sizes in Stock", value: clampField([inStockAnywhere.join(" | ")].filter(Boolean), "None online"), inline: false });
+
+  const itemNo = colorway.kicId.replace(/^KIC_/, "");
+  return {
+    username: opts.username || "Abercrombie & Fitch",
+    ...(opts.avatarUrl ? { avatar_url: opts.avatarUrl } : {}),
+    embeds: [
+      {
+        author: { name: "www.abercrombie.com" },
+        title: `${prefix}${colorway.name}`,
+        url,
+        description: `${titlePrefix}${[kind, titleCase(colorway.color), priceShort(skus[0])].filter(Boolean).join(" · ")}`,
+        color: KIND_COLOR[kind],
+        ...(colorway.imageUrl ? { thumbnail: { url: colorway.imageUrl } } : {}),
+        fields,
+        footer: { text: `Abercrombie & Fitch Monitor${itemNo ? ` · #${itemNo}` : ""}` },
+        timestamp: now.toISOString(),
+      },
+    ],
+  };
+}
+
+// Posts to a Discord webhook; waits out 429 rate limits (retry_after) and retries blips.
+export async function postDiscord(webhookUrl: string, payload: unknown): Promise<void> {
+  const url = `${webhookUrl}${webhookUrl.includes("?") ? "&" : "?"}wait=true`;
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+      if (res.status === 429) {
+        const body = (await res.json().catch(() => ({}))) as { retry_after?: number };
+        await sleep(Math.min(30_000, Math.ceil((body.retry_after ?? 1) * 1000) + 250));
+        continue;
+      }
+      if (!res.ok) throw new Error(`Discord returned ${res.status}: ${(await res.text()).slice(0, 200)}`);
+      return;
+    } catch (err) {
+      lastErr = err;
+      await sleep(1500 * (attempt + 1));
+    }
+  }
+  throw lastErr ?? new Error("Discord send failed");
+}
+
+export function discordWebhookFor(label: string, env = process.env): string | undefined {
+  return env[`DISCORD_WEBHOOK_${label}`];
+}
+
+async function sendAnfDiscord(
+  colorway: AnfColorway, skus: AnfSku[], kind: AnfAlertKind, stores: AnfStoreStock[] | undefined, d: AnfDiscordOptions, titlePrefix = ""
+) {
+  const payload = buildAnfDiscordPayload(colorway, skus, kind, stores, d, new Date(), titlePrefix);
+  for (const label of d.labels) {
+    const hook = discordWebhookFor(label);
+    if (!hook) {
+      if (!missingWebhookWarned.has(label)) {
+        missingWebhookWarned.add(label);
+        console.error(`[anf][ERROR] DISCORD_WEBHOOK_${label} is not set — Discord alerts for it are skipped`);
+      }
+      continue;
+    }
+    try {
+      await postDiscord(hook, payload);
+      console.log(`[anf][DISCORD SENT] ${label} — ${colorway.name}`);
+    } catch (err) {
+      // Discord is a secondary channel: log, never block or undo the ntfy alert.
+      console.error(`[anf][ERROR] Discord ${label} failed: ${(err as Error).message}`);
+    }
+  }
+}
+
+export async function sendAnfRestockAlert(
+  colorway: AnfColorway,
+  skus: AnfSku[],
+  isFirstSighting: AnfAlertKind | boolean,
+  titlePrefix = "",
+  stores?: AnfStoreStock[],
+  discord?: AnfDiscordOptions
+): Promise<void> {
+  const msg = buildAnfRestockMessage(colorway, skus, isFirstSighting, titlePrefix, stores);
+  await publishJson(msg); // primary channel — throws so the monitor retries on the next check
+  console.log(`[anf][SENT] ${msg.title} — ${skus.map(anfSizeName).join(", ")}`);
+  if (discord?.labels.length) {
+    const kind: AnfAlertKind = typeof isFirstSighting === "boolean" ? (isFirstSighting ? "IN STOCK" : "RESTOCK") : isFirstSighting;
+    await sendAnfDiscord(colorway, skus, kind, stores, discord, titlePrefix);
+  }
+}
+
+// Monitor-health notices (blocked / recovered / watched item missing), so a monitor
+// that silently stopped seeing the site never looks like "still sold out".
+export async function sendAnfHealthAlert(title: string, body: string): Promise<void> {
+  await publishJson({ title, message: body, priority: 3, tags: ["warning"] });
+  console.log(`[anf][HEALTH SENT] ${title}`);
 }

@@ -1,3 +1,5 @@
+import type { AnfConfig } from "./anf/types";
+
 export interface ShopifyVariant {
   id: number;
   title: string;
@@ -68,6 +70,8 @@ export interface StoreConfig {
 export interface MonitorConfig {
   stores: StoreConfig[];
   cartLinks?: CartLinksConfig;
+  // Abercrombie & Fitch watches (not Shopify — see src/anf/).
+  anf?: AnfConfig;
 }
 
 // Shipping details used to build a pre-filled checkout link.

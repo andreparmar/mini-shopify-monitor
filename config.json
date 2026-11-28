@@ -75,7 +75,8 @@
       }
     ],
     "discordUsername": "Abercrombie & Fitch",
-    "discordAvatarUrl": "https://cdn.discordapp.com/attachments/1562311513140891719/1576329600542187801/idpsSYcAuo_1795896656950.jpeg?ex=6b0c86d7&is=6b0b3557&hm=ba4683255459b8d608c8a80c1e2d749a9c99326031a1b2c93ab1cbe13dcc7554&",
-    "lastRadius": 75
+    "discordAvatarUrl": "https://raw.githubusercontent.com/andreparmar/mini-shopify-monitor/master/assets/anf-avatar.jpg",
+    "lastRadius": 75,
+    "storeIntervalSeconds": 120
   }
 }

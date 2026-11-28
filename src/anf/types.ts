@@ -1,0 +1,98 @@
+// Abercrombie & Fitch data model, as embedded in the site's server-rendered pages.
+// A product page ("PDP") carries the whole *collection*: every colorway of a style
+// plus every SKU (colorway x size x length) with a live unit count.
+
+export interface AnfSku {
+  shortSku: string;
+  productId: string; // colorway id
+  size: string; // "L"   (from sizePrimary "L_p")
+  length: string | null; // "Regular" (from sizeSecondary "Regular_s"); null for one-dimension sizing
+  label: string; // "L X Regular"
+  inventory: number;
+  inventoryStatus: string;
+  available: boolean; // orderable now: units on hand, backorderable, or pre-order
+  orderNote: "backorder" | "pre-order" | null; // orderable without units on hand
+  price: string; // what you pay now: sale price if on sale, else list ("$85")
+  originalPrice: string | null; // list price, set only when on sale ("$85")
+  memberPrice: string | null; // A&F member price when different ("$63.75")
+  memberLabel: string | null; // e.g. "Black Friday Price"
+}
+
+export interface AnfColorway {
+  productId: string;
+  name: string; // "Home Alone Crew Sweatshirt"
+  color: string; // "warm beige" (visible) or color family "Black" (hidden)
+  kicId: string;
+  storeItemNumber: string | null;
+  webItemNumber: string | null;
+  pdpUrl: string; // absolute, with ?seq= selecting this colorway
+  imageUrl: string;
+  gender: string | null; // "M" | "F" — for the "Men's"/"Women's" title prefix
+  // Hidden = present in the SKU list but not shown on the page (A&F hides sold-out colorways).
+  hidden: boolean;
+}
+
+export interface AnfCollection {
+  collectionId: string;
+  pageProductId: string;
+  sizeHeading: string; // "Size"
+  lengthHeading: string | null; // "Length"
+  sizes: string[]; // ordered: XS S M L XL XXL
+  lengths: string[]; // ordered: Regular Tall
+  colorways: AnfColorway[];
+  skus: AnfSku[];
+}
+
+export interface AnfSearchProduct {
+  productId: string;
+  name: string;
+  price: string;
+  collectionId: string;
+  pdpUrl: string;
+  swatches: string[];
+}
+
+// ── Config ────────────────────────────────────────────────────────────────────
+
+// Where the store search is centred lives in the ANF_STORE_LOCATION env var ("lat,lng"),
+// NOT here — config.json is committed to a public repo, and a home location is personal.
+export interface AnfStoreWatch {
+  radiusMiles: number;
+  storeNumbers: string[]; // [] = every store within the radius
+  storeNames?: Record<string, string>; // storeNumber -> name (public store info), for display
+}
+
+export interface AnfWatch {
+  name: string; // display label, e.g. "Home Alone Crew Sweatshirt"
+  pdpUrl: string; // any PDP URL of the collection containing the colorway
+  productId: string; // the colorway to watch
+  // Exact SKUs (colorway x size x length) picked in the CLI. When set, this is the
+  // source of truth and sizes/lengths are informational only.
+  shortSkus?: string[];
+  sizeLabels?: string[]; // display only, e.g. ["L Regular", "XL Regular"]
+  sizes: string[]; // [] = any size     (used when shortSkus is absent / "All sizes")
+  lengths: string[]; // [] = any length
+  stores?: AnfStoreWatch; // also watch in-store stock near ANF_STORE_LOCATION
+  // Discord webhook labels to ALSO send this watch's alerts to. Each label resolves to the
+  // env var DISCORD_WEBHOOK_<LABEL> (webhook URLs are secrets — never in config.json).
+  discord?: string[];
+}
+
+export interface AnfConfig {
+  intervalSeconds: number; // online / product page check, ~45s
+  storeIntervalSeconds?: number; // in-store check, default ~120s
+  watches: AnfWatch[];
+  // Product pages can sit in A&F's CDN cache for up to an hour. When true, each check
+  // requests a distinct but natural-looking URL (A&F's own gridProductPosition param)
+  // so it is less likely to be answered from a stale cached copy.
+  cacheBust?: boolean;
+  discordUsername?: string; // bot name shown in Discord (default "Abercrombie & Fitch")
+  discordAvatarUrl?: string; // bot avatar — use a PERMANENT image link
+}
+
+export interface AnfSkuState {
+  available: boolean;
+  inventory: number;
+}
+
+export type AnfStateMap = Record<string, AnfSkuState>; // keyed by shortSku

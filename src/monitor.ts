@@ -1,6 +1,7 @@
 import { loadState, saveState } from "./state";
 import { sendRestockAlert } from "./notifier";
 import { loadConfig } from "./config";
+import { runAnf } from "./anf/monitor";
 import { loadCheckoutDetailsFromEnv, resolveCartLinksConfig } from "./cartLinks";
 import type {
   CheckoutDetails,
@@ -193,10 +194,14 @@ async function main() {
 
   const config = loadConfig();
   const checkoutDetails = loadCheckoutDetailsFromEnv();
-  console.log(`[INIT] Loaded ${config.stores.length} store(s) from config.json`);
+  const anfWatches = config.anf?.watches.length ?? 0;
+  console.log(`[INIT] Loaded ${config.stores.length} store(s) and ${anfWatches} A&F watch(es) from config.json`);
 
-  // Run all store loops in parallel — each manages its own interval
-  await Promise.all(config.stores.map((store) => runStore(config, store, checkoutDetails)));
+  // Run all loops in parallel — each manages its own interval
+  await Promise.all([
+    ...config.stores.map((store) => runStore(config, store, checkoutDetails)),
+    ...(config.anf && anfWatches > 0 ? [runAnf(config.anf)] : []),
+  ]);
 }
 
 main();

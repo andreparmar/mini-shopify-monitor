@@ -1,0 +1,354 @@
+import { loadState, saveState } from "../state";
+import { sendAnfHealthAlert, sendAnfRestockAlert, type AnfDiscordOptions } from "../notifier";
+import { AnfBlockedError, AnfClient } from "./http";
+import { parsePdp, watchCovers, withGridPosition } from "./parse";
+import { searchStoreStock, type AnfStoreStock } from "./stores";
+import type { AnfCollection, AnfColorway, AnfConfig, AnfSku, AnfStateMap, AnfWatch } from "./types";
+
+const STATE_NAME = "anf";
+const STORE_STATE_NAME = "anf-stores";
+const FAILURES_BEFORE_HEALTH_ALERT = 3;
+const DEFAULT_STORE_INTERVAL_S = 120;
+const STORE_DATA_FRESH_MS = 10 * 60_000; // attach store stock to online alerts if this recent
+
+// After a block/error, stop hitting that endpoint for a while instead of polling straight
+// through it — hammering a soft block is how it becomes a hard IP ban.
+const BACKOFF_BASE_MS = 2 * 60_000;
+const BACKOFF_MAX_MS = 15 * 60_000;
+
+export function backoffMs(consecutiveFailures: number, retryAfterSec: number | null): number {
+  const exp = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** Math.max(0, consecutiveFailures - 1));
+  const serverAsked = retryAfterSec !== null ? retryAfterSec * 1000 : 0;
+  return Math.max(exp, serverAsked);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+// Randomized spacing (±25%) so checks never land on a fixed, machine-like rhythm.
+function jitter(ms: number, spread = 0.25): number {
+  return Math.round(ms * (1 - spread + Math.random() * spread * 2));
+}
+
+// ── Online (product page) ────────────────────────────────────────────────────
+
+export interface WatchEvaluation {
+  colorway: AnfColorway | undefined;
+  matching: AnfSku[]; // every SKU the watch covers (any stock)
+  newlyAvailable: AnfSku[]; // covered SKUs that just became buyable
+  firstSighting: boolean; // none of the newly available SKUs were ever seen before
+}
+
+// Pure decision step: what changed for one watch between the saved state and this poll.
+export function evaluateWatch(collection: AnfCollection, watch: AnfWatch, state: AnfStateMap): WatchEvaluation {
+  const matching = collection.skus.filter((s) => watchCovers(s, watch));
+  const newlyAvailable = matching.filter((s) => s.available && !state[s.shortSku]?.available);
+  return {
+    colorway: collection.colorways.find((c) => c.productId === watch.productId),
+    matching,
+    newlyAvailable,
+    firstSighting: newlyAvailable.length > 0 && newlyAvailable.every((s) => !state[s.shortSku]),
+  };
+}
+
+// ── In-store ─────────────────────────────────────────────────────────────────
+
+export type StoreQtyMap = Record<string, number>; // "storeNumber:shortSku" -> units
+
+export interface StoreEvaluation {
+  watched: AnfStoreStock[]; // results limited to the watch's stores
+  current: StoreQtyMap; // units now, per watched store × covered SKU (absent = 0)
+  newlyInStore: AnfSku[]; // covered SKUs that just appeared (0 → >0) at any watched store
+}
+
+// Pure decision step for one watch's store results.
+export function evaluateStores(
+  results: AnfStoreStock[],
+  watch: AnfWatch,
+  covered: AnfSku[],
+  previous: StoreQtyMap | undefined
+): StoreEvaluation {
+  const only = watch.stores?.storeNumbers ?? [];
+  const watched = only.length ? results.filter((st) => only.includes(st.storeNumber)) : results;
+  const current: StoreQtyMap = {};
+  const newly = new Set<string>();
+  for (const st of watched) {
+    for (const sku of covered) {
+      const qty = st.stock.find((x) => x.shortSku === sku.shortSku)?.quantity ?? 0;
+      const key = `${st.storeNumber}:${sku.shortSku}`;
+      if (qty > 0) current[key] = qty;
+      if (qty > 0 && !((previous?.[key] ?? 0) > 0)) newly.add(sku.shortSku);
+    }
+  }
+  return { watched, current, newlyInStore: covered.filter((s) => newly.has(s.shortSku)) };
+}
+
+// ── Shared helpers ───────────────────────────────────────────────────────────
+
+// Centre of the store search: ANF_STORE_LOCATION="lat,lng" (set by the CLI, synced to
+// Railway). Kept out of config.json because the repo is public.
+export function readStoreLocation(env = process.env): { latitude: number; longitude: number; label: string } | null {
+  const m = (env.ANF_STORE_LOCATION ?? "").match(/^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/);
+  if (!m) return null;
+  return { latitude: Number(m[1]), longitude: Number(m[2]), label: env.ANF_STORE_LOCATION_LABEL || "your location" };
+}
+
+function describeWatch(w: AnfWatch): string {
+  const sizes = w.shortSkus?.length
+    ? `${w.shortSkus.length} size(s)`
+    : `${w.sizes.length ? w.sizes.join("/") : "all sizes"}${w.lengths.length ? ` × ${w.lengths.join("/")}` : ""}`;
+  const stores = w.stores
+    ? ` + in-store (${w.stores.storeNumbers.length ? `${w.stores.storeNumbers.length} picked` : `all within ${w.stores.radiusMiles} mi`})`
+    : "";
+  const discord = w.discord?.length ? ` + Discord ${w.discord.join(",")}` : "";
+  return `${w.name} [${sizes}]${stores}${discord}`;
+}
+
+export function watchKey(w: AnfWatch): string {
+  return `${w.productId}|${(w.shortSkus ?? []).join(",")}|${w.sizes.join(",")}|${w.lengths.join(",")}`;
+}
+
+async function safeHealthAlert(title: string, body: string): Promise<void> {
+  try {
+    await sendAnfHealthAlert(title, body);
+  } catch (err) {
+    console.error(`[anf][ERROR] health alert failed: ${(err as Error).message}`);
+  }
+}
+
+// Tracks consecutive failures + backoff for one endpoint and sends blocked/recovered
+// notices exactly once per outage.
+class Health {
+  private failures = new Map<string, number>();
+  private pausedUntil = new Map<string, number>();
+
+  constructor(private readonly what: string) {}
+
+  paused(key: string): boolean {
+    return Date.now() < (this.pausedUntil.get(key) ?? 0);
+  }
+
+  async failed(key: string, err: unknown, client: AnfClient): Promise<void> {
+    const n = (this.failures.get(key) ?? 0) + 1;
+    this.failures.set(key, n);
+    const blocked = err instanceof AnfBlockedError;
+    const wait = backoffMs(n, blocked ? (err as AnfBlockedError).retryAfterSec : null);
+    this.pausedUntil.set(key, Date.now() + wait);
+    console.error(
+      `[anf][${this.what}] ${blocked ? "BLOCKED" : "FAILED"} (${n}x) ${key}: ${(err as Error).message} — pausing ${Math.round(wait / 1000)}s`
+    );
+    if (blocked) client.reset(); // don't keep riding a burned session
+    if (n === FAILURES_BEFORE_HEALTH_ALERT) {
+      await safeHealthAlert(
+        `A&F ${this.what} checks failing`,
+        `${n} ${this.what} checks in a row failed — those alerts are paused until it recovers.\n${(err as Error).message}`
+      );
+    }
+  }
+
+  async ok(key: string): Promise<void> {
+    if ((this.failures.get(key) ?? 0) >= FAILURES_BEFORE_HEALTH_ALERT) {
+      await safeHealthAlert(`A&F ${this.what} checks recovered`, `${this.what} checks are working again — alerts resumed.`);
+    }
+    this.failures.set(key, 0);
+    this.pausedUntil.delete(key);
+  }
+}
+
+function discordFor(config: AnfConfig, w: AnfWatch, col: AnfCollection | undefined): AnfDiscordOptions | undefined {
+  if (!w.discord?.length) return undefined;
+  return {
+    labels: w.discord,
+    username: config.discordUsername,
+    avatarUrl: config.discordAvatarUrl,
+    allSkus: col?.skus.filter((s) => s.productId === w.productId),
+  };
+}
+
+// ── Runner ───────────────────────────────────────────────────────────────────
+
+export async function runAnf(config: AnfConfig): Promise<void> {
+  const client = new AnfClient(); // one browser-like session shared by both loops
+  const state = loadState<AnfStateMap>(STATE_NAME);
+  const storeState = loadState<Record<string, StoreQtyMap>>(STORE_STATE_NAME);
+  const onlineHealth = new Health("online");
+  const storeHealth = new Health("in-store");
+  const missing = new Map<string, number>();
+
+  // Latest page data per URL — the store loop needs each watch's SKUs, name and photo.
+  const latest = new Map<string, AnfCollection>();
+  // Latest store results per watch — attached to online alerts while fresh.
+  const latestStores = new Map<string, { at: number; stores: AnfStoreStock[] }>();
+
+  const storeIntervalS = config.storeIntervalSeconds ?? DEFAULT_STORE_INTERVAL_S;
+  const storeLocation = readStoreLocation();
+  const storeWatches = storeLocation ? config.watches.filter((w) => w.stores) : [];
+  if (!storeLocation && config.watches.some((w) => w.stores)) {
+    console.error("[anf][ERROR] in-store watches configured but ANF_STORE_LOCATION is not set — in-store checks disabled");
+    await safeHealthAlert(
+      "A&F in-store checks are OFF",
+      "Some watches have in-store stores, but ANF_STORE_LOCATION isn't set on the server. Re-run the store setup in cli.py and sync to Railway."
+    );
+  }
+
+  console.log(
+    `[anf] Starting — ${config.watches.length} watch(es): online every ~${config.intervalSeconds}s` +
+      (storeWatches.length ? `, in-store every ~${storeIntervalS}s near ${storeLocation!.label}` : "") +
+      (config.cacheBust ? ", cache-bust on" : "")
+  );
+  for (const w of config.watches) console.log(`[anf]   • ${describeWatch(w)}`);
+
+  const byUrl = new Map<string, AnfWatch[]>();
+  for (const w of config.watches) byUrl.set(w.pdpUrl, [...(byUrl.get(w.pdpUrl) ?? []), w]);
+
+  const onlineTick = async () => {
+    const ts = new Date().toISOString();
+    let first = true;
+
+    for (const [url, watches] of byUrl) {
+      if (onlineHealth.paused(url)) continue;
+      if (!first) await sleep(jitter(3000));
+      first = false;
+
+      let collection: AnfCollection;
+      let cacheNote = "";
+      try {
+        const page = await client.getPage(config.cacheBust ? withGridPosition(url) : url);
+        collection = parsePdp(page.html);
+        cacheNote = ` (${page.ageSec !== null ? `page age ${page.ageSec}s, ` : ""}${page.xCache ?? "?"})`;
+      } catch (err) {
+        await onlineHealth.failed(url, err, client);
+        continue;
+      }
+      await onlineHealth.ok(url);
+      latest.set(url, collection);
+
+      for (const watch of watches) {
+        const ev = evaluateWatch(collection, watch, state);
+        const key = watchKey(watch);
+
+        if (ev.matching.length === 0) {
+          const n = (missing.get(key) ?? 0) + 1;
+          missing.set(key, n);
+          console.warn(`[anf][${ts}] ${describeWatch(watch)} — no matching SKUs on the page (${n}x)`);
+          if (n === FAILURES_BEFORE_HEALTH_ALERT) {
+            await safeHealthAlert(
+              "A&F watch not found",
+              `${describeWatch(watch)} is no longer on ${url}. It may have been delisted — re-add it from the CLI.`
+            );
+          }
+          continue;
+        }
+        missing.set(key, 0);
+
+        let alerted = true;
+        if (ev.newlyAvailable.length > 0 && ev.colorway) {
+          const fresh = latestStores.get(key);
+          const stores = watch.stores && fresh && Date.now() - fresh.at < STORE_DATA_FRESH_MS ? fresh.stores : undefined;
+          try {
+            await sendAnfRestockAlert(
+              ev.colorway, ev.newlyAvailable, ev.firstSighting ? "IN STOCK" : "RESTOCK", "", stores, discordFor(config, watch, collection)
+            );
+          } catch (err) {
+            alerted = false;
+            console.error(`[anf][ERROR] restock alert failed for ${watch.name}:`, err);
+          }
+        }
+
+        for (const sku of ev.matching) {
+          // If the alert didn't go out, leave newly-available SKUs marked unavailable so
+          // the next poll retries the alert instead of silently swallowing the restock.
+          if (!alerted && ev.newlyAvailable.includes(sku)) continue;
+          state[sku.shortSku] = { available: sku.available, inventory: sku.inventory };
+        }
+
+        const summary = ev.matching.map((s) => `${s.label}: ${s.available ? (s.orderNote ?? s.inventory) : "sold out"}`).join(" · ");
+        console.log(`[anf][${ts}] online ${watch.name} — ${summary}${cacheNote}`);
+      }
+    }
+    saveState(STATE_NAME, state);
+  };
+
+  const storeTick = async () => {
+    const ts = new Date().toISOString();
+    // One store query per location, covering every SKU of every watch at that location.
+    const groups = new Map<string, AnfWatch[]>();
+    for (const w of storeWatches) {
+      const g = `within ${w.stores!.radiusMiles} mi`;
+      groups.set(g, [...(groups.get(g) ?? []), w]);
+    }
+
+    let first = true;
+    for (const [group, watches] of groups) {
+      if (storeHealth.paused(group)) continue;
+
+      const coveredByWatch = new Map<AnfWatch, { colorway: AnfColorway; skus: AnfSku[] }>();
+      for (const w of watches) {
+        const col = latest.get(w.pdpUrl);
+        const colorway = col?.colorways.find((c) => c.productId === w.productId);
+        const skus = col?.skus.filter((s) => watchCovers(s, w)) ?? [];
+        if (colorway && skus.length) coveredByWatch.set(w, { colorway, skus });
+      }
+      if (coveredByWatch.size === 0) continue; // product page not read yet — nothing to ask about
+
+      if (!first) await sleep(jitter(3000));
+      first = false;
+
+      const allSkus = [...new Set([...coveredByWatch.values()].flatMap((c) => c.skus.map((s) => s.shortSku)))];
+      const loc = storeLocation!;
+      let results: AnfStoreStock[];
+      try {
+        results = await searchStoreStock(
+          client,
+          { latitude: loc.latitude, longitude: loc.longitude, radiusMiles: watches[0].stores!.radiusMiles, shortSkus: allSkus },
+          watches[0].pdpUrl
+        );
+      } catch (err) {
+        await storeHealth.failed(group, err, client);
+        continue;
+      }
+      await storeHealth.ok(group);
+
+      for (const [w, { colorway, skus }] of coveredByWatch) {
+        const key = watchKey(w);
+        latestStores.set(key, { at: Date.now(), stores: results });
+        const ev = evaluateStores(results, w, skus, storeState[key]);
+
+        let alerted = true;
+        if (ev.newlyInStore.length > 0) {
+          try {
+            await sendAnfRestockAlert(colorway, ev.newlyInStore, "IN STORE", "", ev.watched, discordFor(config, w, latest.get(w.pdpUrl)));
+          } catch (err) {
+            alerted = false;
+            console.error(`[anf][ERROR] in-store alert failed for ${w.name}:`, err);
+          }
+        }
+        // On a failed send keep the old snapshot, so the next store check retries the alert.
+        if (alerted) storeState[key] = ev.current;
+
+        const units = Object.values(ev.current).reduce((a, b) => a + b, 0);
+        console.log(`[anf][${ts}] in-store ${w.name} — ${units} unit(s) across ${ev.watched.length} watched store(s)`);
+      }
+    }
+    saveState(STORE_STATE_NAME, storeState);
+  };
+
+  const loop = (tick: () => Promise<void>, intervalS: number, label: string) => {
+    const run = async () => {
+      try {
+        await tick();
+      } catch (err) {
+        console.error(`[anf][ERROR] ${label} tick crashed:`, err);
+      }
+      setTimeout(run, jitter(intervalS * 1000));
+    };
+    return run;
+  };
+
+  await loop(onlineTick, config.intervalSeconds, "online")();
+  if (storeWatches.length) {
+    // Offset the first store check so the two loops don't fire in lockstep.
+    setTimeout(loop(storeTick, storeIntervalS, "in-store"), jitter(15_000, 0.5));
+  }
+}

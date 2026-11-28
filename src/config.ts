@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import type { CartLinksConfig, MonitorConfig } from "./types";
+import type { AnfConfig } from "./anf/types";
 
 const CONFIG_PATH = path.join(process.cwd(), "config.json");
 const VALID_CART_LINK_MODES = new Set(["off", "cart", "checkout"]);
@@ -15,6 +16,42 @@ function validateCartLinks(cartLinks: CartLinksConfig | undefined, context: stri
   }
 }
 
+function validateAnf(anf: AnfConfig | undefined): void {
+  if (!anf) return;
+  if (!Number.isFinite(anf.intervalSeconds) || anf.intervalSeconds < 20) {
+    throw new Error("anf.intervalSeconds must be >= 20");
+  }
+  if (!Array.isArray(anf.watches)) throw new Error("anf.watches must be an array");
+  if (anf.storeIntervalSeconds !== undefined && (!Number.isFinite(anf.storeIntervalSeconds) || anf.storeIntervalSeconds < 60)) {
+    throw new Error("anf.storeIntervalSeconds must be >= 60");
+  }
+  if (anf.cacheBust !== undefined && typeof anf.cacheBust !== "boolean") {
+    throw new Error("anf.cacheBust must be a boolean");
+  }
+  for (const w of anf.watches) {
+    const label = `A&F watch '${w.name ?? w.productId}'`;
+    if (!w.name) throw new Error(`${label} missing 'name'`);
+    if (!/^https:\/\/www\.abercrombie\.com\/shop\//.test(w.pdpUrl ?? "")) {
+      throw new Error(`${label} pdpUrl must be an https://www.abercrombie.com/shop/... product URL`);
+    }
+    if (!/^\d+$/.test(w.productId ?? "")) throw new Error(`${label} productId must be numeric`);
+    if (!Array.isArray(w.sizes) || !Array.isArray(w.lengths)) {
+      throw new Error(`${label} sizes and lengths must be arrays ([] = any)`);
+    }
+    if (w.shortSkus !== undefined && (!Array.isArray(w.shortSkus) || w.shortSkus.some((x) => !/^\d+$/.test(x)))) {
+      throw new Error(`${label} shortSkus must be an array of numeric SKUs`);
+    }
+    if (w.discord !== undefined && (!Array.isArray(w.discord) || w.discord.some((d) => !/^[A-Z0-9_]+$/.test(d)))) {
+      throw new Error(`${label} discord must be a list of labels like ["HOME_ALONE"] (A-Z, 0-9, _)`);
+    }
+    if (w.stores) {
+      const st = w.stores;
+      if (!Number.isFinite(st.radiusMiles) || st.radiusMiles <= 0) throw new Error(`${label} stores.radiusMiles must be > 0`);
+      if (!Array.isArray(st.storeNumbers)) throw new Error(`${label} stores.storeNumbers must be an array ([] = all in radius)`);
+    }
+  }
+}
+
 export function loadConfig(): MonitorConfig {
   if (!fs.existsSync(CONFIG_PATH)) {
     throw new Error(`config.json not found at ${CONFIG_PATH}`);
@@ -23,8 +60,10 @@ export function loadConfig(): MonitorConfig {
   const raw = fs.readFileSync(CONFIG_PATH, "utf-8");
   const config = JSON.parse(raw) as MonitorConfig;
 
-  if (!Array.isArray(config.stores) || config.stores.length === 0) {
-    throw new Error("config.json must have at least one store in 'stores'");
+  if (!Array.isArray(config.stores)) config.stores = [];
+  validateAnf(config.anf);
+  if (config.stores.length === 0 && !(config.anf && config.anf.watches.length > 0)) {
+    throw new Error("config.json must have at least one store in 'stores' or one A&F watch in 'anf.watches'");
   }
 
   validateCartLinks(config.cartLinks, "config.json");

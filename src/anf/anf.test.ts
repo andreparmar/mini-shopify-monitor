@@ -1,0 +1,289 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "fs";
+import path from "path";
+import { isChallengePage, normalizeSize, parsePdp, parseSearchPage, skuMatches, withGridPosition } from "./parse";
+import { backoffMs, evaluateStores, evaluateWatch, readStoreLocation } from "./monitor";
+import { buildAnfDiscordPayload, buildAnfPriceLine, buildAnfRestockMessage, discordWebhookFor } from "../notifier";
+import { parseStoreLocatorResponse } from "./stores";
+import type { AnfSku, AnfStateMap, AnfWatch } from "./types";
+
+// Fixtures are trimmed from a real recorded browsing session (2026-11-28).
+const FIXTURES = path.join(__dirname, "..", "..", "test", "fixtures");
+const fixture = (name: string) => fs.readFileSync(path.join(FIXTURES, name), "utf-8");
+
+const HOME_ALONE = "63900086";
+
+const homeAloneLargeRegular: AnfWatch = {
+  name: "Home Alone Crew Sweatshirt",
+  pdpUrl: "https://www.abercrombie.com/shop/us/p/nyc-taxi-crew-sweatshirt-63899391?seq=02",
+  productId: HOME_ALONE,
+  sizes: ["L"],
+  lengths: ["Regular"],
+};
+
+test("parsePdp reads the whole collection, including the hidden sold-out colorway", () => {
+  const col = parsePdp(fixture("anf-pdp-nyc-taxi.html"));
+  assert.equal(col.collectionId, "718691");
+  assert.deepEqual(col.sizes, ["XS", "S", "M", "L", "XL", "XXL"]);
+  assert.deepEqual(col.lengths, ["Regular", "Tall"]);
+  assert.equal(col.skus.length, 36);
+
+  const homeAlone = col.colorways.find((c) => c.productId === HOME_ALONE);
+  assert.ok(homeAlone, "hidden colorway must be surfaced");
+  assert.equal(homeAlone.name, "Home Alone Crew Sweatshirt");
+  assert.equal(homeAlone.hidden, true);
+  assert.equal(homeAlone.kicId, "KIC_122-6782-01837-906");
+  assert.equal(homeAlone.pdpUrl, "https://www.abercrombie.com/shop/us/p/nyc-taxi-crew-sweatshirt-63899391?seq=02");
+  assert.equal(homeAlone.imageUrl, "https://img.abercrombie.com/is/image/anf/KIC_122-6782-01837-906_prod1.jpg?policy=product-large");
+
+  const taxi = col.colorways.find((c) => c.productId === "63899994");
+  assert.equal(taxi?.hidden, false);
+  assert.equal(taxi?.storeItemNumber, "122-488-01850-178");
+});
+
+test("SKUs carry size, length and the real unit count", () => {
+  const col = parsePdp(fixture("anf-pdp-nyc-taxi.html"));
+  const lReg = col.skus.find((s) => s.shortSku === "669193115");
+  assert.deepEqual(
+    { size: lReg?.size, length: lReg?.length, inventory: lReg?.inventory, available: lReg?.available, price: lReg?.price },
+    { size: "L", length: "Regular", inventory: 0, available: false, price: "$85" }
+  );
+  const taxiLReg = col.skus.find((s) => s.shortSku === "670452903");
+  assert.equal(taxiLReg?.inventory, 319);
+  assert.equal(taxiLReg?.available, true);
+});
+
+test("skuMatches filters by colorway, size aliases and length", () => {
+  const col = parsePdp(fixture("anf-pdp-nyc-taxi.html"));
+  const hits = col.skus.filter((s) => skuMatches(s, HOME_ALONE, ["large"], ["regular"]));
+  assert.deepEqual(hits.map((s) => s.shortSku), ["669193115"]);
+
+  const anyLength = col.skus.filter((s) => skuMatches(s, HOME_ALONE, ["L", "XL"], []));
+  assert.equal(anyLength.length, 4); // L/XL × Regular/Tall
+
+  const everything = col.skus.filter((s) => skuMatches(s, HOME_ALONE, [], []));
+  assert.equal(everything.length, 10);
+  assert.equal(normalizeSize("x-large"), "XL");
+});
+
+test("evaluateWatch: sold out → no alert", () => {
+  const col = parsePdp(fixture("anf-pdp-nyc-taxi.html"));
+  const ev = evaluateWatch(col, homeAloneLargeRegular, {});
+  assert.equal(ev.matching.length, 1);
+  assert.equal(ev.newlyAvailable.length, 0);
+});
+
+test("evaluateWatch: restock of a known-sold-out SKU fires a RESTOCK", () => {
+  const col = parsePdp(fixture("anf-pdp-nyc-taxi.html"));
+  const sku = col.skus.find((s) => s.shortSku === "669193115")!;
+  sku.inventory = 42;
+  sku.available = true;
+
+  const state: AnfStateMap = { "669193115": { available: false, inventory: 0 } };
+  const ev = evaluateWatch(col, homeAloneLargeRegular, state);
+  assert.deepEqual(ev.newlyAvailable.map((s) => s.shortSku), ["669193115"]);
+  assert.equal(ev.firstSighting, false);
+  assert.equal(ev.colorway?.name, "Home Alone Crew Sweatshirt");
+
+  // Already alerted (state says available) → no repeat alert.
+  const again = evaluateWatch(col, homeAloneLargeRegular, { "669193115": { available: true, inventory: 42 } });
+  assert.equal(again.newlyAvailable.length, 0);
+});
+
+test("evaluateWatch: in stock on first sight is flagged as a first sighting", () => {
+  const col = parsePdp(fixture("anf-pdp-nyc-taxi.html"));
+  const taxi: AnfWatch = { ...homeAloneLargeRegular, name: "NYC Taxi", productId: "63899994" };
+  const ev = evaluateWatch(col, taxi, {});
+  assert.equal(ev.newlyAvailable.length, 1);
+  assert.equal(ev.firstSighting, true);
+});
+
+test("the Fastly challenge page is detected and never parsed as stock", () => {
+  const html = fixture("anf-challenge.html");
+  assert.equal(isChallengePage(html), true);
+  assert.throws(() => parsePdp(html), /challenge/);
+  // Real pages also load Fastly's sensor script — that alone must NOT read as a challenge.
+  const realPage = fixture("anf-pdp-nyc-taxi.html");
+  assert.ok(realPage.includes("/_fs-ch-"), "fixture must keep the real page's Fastly script tag");
+  assert.equal(isChallengePage(realPage), false);
+});
+
+test("parseSearchPage lists products with their collection and PDP url", () => {
+  const results = parseSearchPage(fixture("anf-search-home-alone.html"));
+  assert.equal(results.length, 12);
+  assert.equal(results[0].name, "NYC Taxi Crew Sweatshirt");
+  assert.equal(results[0].collectionId, "718691");
+  assert.match(results[0].pdpUrl, /^https:\/\/www\.abercrombie\.com\/shop\/us\/p\/nyc-taxi-crew-sweatshirt-63899391/);
+});
+
+test("restock message (Clean list): sizes, color, price, online, image, link + buttons", () => {
+  const col = parsePdp(fixture("anf-pdp-nyc-taxi.html"));
+  const colorway = col.colorways.find((c) => c.productId === HOME_ALONE)!;
+  const lReg = { ...col.skus.find((s) => s.shortSku === "669193115")!, inventory: 42, available: true };
+
+  const msg = buildAnfRestockMessage(colorway, [lReg], false);
+  assert.equal(msg.title, "RESTOCK · Home Alone Crew Sweatshirt");
+  assert.equal(msg.message, "L Regular · Black · $85\n\n🛒 Online — 42\n\n#122-6782-01837-906");
+  assert.equal(msg.priority, 5);
+  assert.equal(msg.click, colorway.pdpUrl);
+  assert.deepEqual(msg.actions?.map((a) => a.label), ["Open product", "Bag", "Checkout"]);
+  assert.equal(msg.attach, "https://img.abercrombie.com/is/image/anf/KIC_122-6782-01837-906_prod1.jpg?policy=product-large");
+  assert.equal(msg.filename, "home-alone-crew-sweatshirt.jpg");
+  assert.equal(buildAnfRestockMessage(colorway, [lReg], true).title, "IN STOCK · Home Alone Crew Sweatshirt");
+});
+
+test("restock message with stores: total, per-store lines sorted by distance, zero-stock stores omitted", () => {
+  const col = parsePdp(fixture("anf-pdp-nyc-taxi.html"));
+  const colorway = col.colorways.find((c) => c.productId === HOME_ALONE)!;
+  const sReg = col.skus.find((s) => s.productId === HOME_ALONE && s.size === "S" && s.length === "Regular")!;
+  const stores = [
+    { storeNumber: "12563", name: "Ellenton Premium Outlets", city: "Ellenton", state: "FL", distanceMiles: 45.51, stock: [{ shortSku: sReg.shortSku, quantity: 1, status: "Available", asOf: "" }] },
+    { storeNumber: "11419", name: "The Mall At Millenia", city: "Orlando", state: "FL", distanceMiles: 47.68, stock: [{ shortSku: sReg.shortSku, quantity: 3, status: "Available", asOf: "" }] },
+    { storeNumber: "10974", name: "Brandon Exchange", city: "Brandon", state: "FL", distanceMiles: 23.6, stock: [{ shortSku: sReg.shortSku, quantity: 0, status: "Unavailable", asOf: "" }] },
+  ];
+  const msg = buildAnfRestockMessage(colorway, [sReg], "IN STORE", "", stores);
+  assert.equal(msg.title, "IN STORE · Home Alone Crew Sweatshirt");
+  assert.equal(
+    msg.message,
+    [
+      "S Regular · Black · $85",
+      "",
+      "🛒 Online — sold out",
+      "🏬 In stores — 4 across 2",
+      "   Ellenton Premium Outlets — 1 · 46 mi",
+      "   Mall at Millenia, Orlando — 3 · 48 mi",
+      "",
+      "#122-6782-01837-906",
+    ].join("\n")
+  );
+});
+
+test("evaluateStores: alerts only on 0 → >0 at a watched store", () => {
+  const col = parsePdp(fixture("anf-pdp-nyc-taxi.html"));
+  const sReg = col.skus.find((s) => s.productId === HOME_ALONE && s.size === "S" && s.length === "Regular")!;
+  const watch: AnfWatch = { ...homeAloneLargeRegular, shortSkus: [sReg.shortSku], stores: { radiusMiles: 75, storeNumbers: ["12563"] } };
+  const results = [
+    { storeNumber: "12563", name: "Ellenton", city: "Ellenton", state: "FL", distanceMiles: 45, stock: [{ shortSku: sReg.shortSku, quantity: 1, status: "Available", asOf: "" }] },
+    { storeNumber: "11419", name: "Millenia", city: "Orlando", state: "FL", distanceMiles: 47, stock: [{ shortSku: sReg.shortSku, quantity: 5, status: "Available", asOf: "" }] },
+  ];
+  const first = evaluateStores(results, watch, [sReg], {});
+  assert.deepEqual(first.newlyInStore.map((s) => s.shortSku), [sReg.shortSku]);
+  assert.deepEqual(first.current, { [`12563:${sReg.shortSku}`]: 1 }); // unpicked store 11419 ignored
+  assert.equal(evaluateStores(results, watch, [sReg], first.current).newlyInStore.length, 0); // no repeat
+});
+
+test("price line shows sale and member pricing when present", () => {
+  const base = parsePdp(fixture("anf-pdp-nyc-taxi.html")).skus[0];
+  assert.equal(buildAnfPriceLine({ ...base, price: "$85", originalPrice: null, memberPrice: null, memberLabel: null }), "$85");
+  assert.equal(
+    buildAnfPriceLine({ ...base, price: "$82.50", originalPrice: "$110", memberPrice: "$61.88", memberLabel: "Black Friday Price" }),
+    "$82.50 (was $110) · Member $61.88 — Black Friday Price"
+  );
+});
+
+test("backoff after failures: 2m → 4m → 8m → capped 15m, and honours Retry-After", () => {
+  assert.equal(backoffMs(1, null), 120_000);
+  assert.equal(backoffMs(2, null), 240_000);
+  assert.equal(backoffMs(3, null), 480_000);
+  assert.equal(backoffMs(9, null), 900_000);
+  assert.equal(backoffMs(1, 1800), 1_800_000); // server asked for longer
+});
+
+test("withGridPosition keeps the product and seq, varies only A&F's own grid params", () => {
+  const u = new URL(withGridPosition("https://www.abercrombie.com/shop/us/p/nyc-taxi-crew-sweatshirt-63899391?seq=02", 7));
+  assert.equal(u.pathname, "/shop/us/p/nyc-taxi-crew-sweatshirt-63899391");
+  assert.equal(u.searchParams.get("seq"), "02");
+  assert.equal(u.searchParams.get("gridProductPosition"), "7");
+});
+
+test("every colorway image link ends in .jpg (so ntfy shows the photo inline)", () => {
+  for (const c of parsePdp(fixture("anf-pdp-nyc-taxi.html")).colorways) {
+    assert.match(new URL(c.imageUrl).pathname, /\.jpg$/, c.name);
+  }
+});
+
+test("store search: live per-store unit counts parsed from the recorded StoreLocatorSearch reply", () => {
+  const stores = parseStoreLocatorResponse(JSON.parse(fixture("anf-store-locator-sample.json")));
+  assert.equal(stores.length, 5);
+  assert.deepEqual(
+    stores.map((s) => [s.storeNumber, s.name, s.stock[0]?.quantity]),
+    [
+      ["10974", "Brandon Exchange", 2],
+      ["11409", "International Plaza", 38],
+      ["11419", "The Mall At Millenia", 51],
+      ["12563", "Ellenton Premium Outlets", 4],
+      ["11638", "The Mall At University Town Center", 11],
+    ]
+  );
+  assert.equal(stores[0].stock[0].shortSku, "665162274");
+  assert.equal(stores[0].stock[0].asOf, "2026-11-28 14:31:13.904");
+  assert.throws(() => parseStoreLocatorResponse({ errors: [{ message: "nope" }] }), /nope/);
+});
+
+test("multi-size message is a list: one size per line, sold-out sizes collapsed, per-store size lines", () => {
+  const col = parsePdp(fixture("anf-pdp-nyc-taxi.html"));
+  const colorway = col.colorways.find((c) => c.productId === HOME_ALONE)!;
+  const order = (x: AnfSku) => col.lengths.indexOf(x.length ?? "") * 10 + col.sizes.indexOf(x.size);
+  const skus = col.skus.filter((s) => s.productId === HOME_ALONE).sort((a, b) => order(a) - order(b))
+    .map((s) => (s.shortSku === "669193115" ? { ...s, inventory: 42, available: true } : s));
+  const sReg = skus.find((s) => s.size === "S" && s.length === "Regular")!;
+  const stores = [{ storeNumber: "12563", name: "Ellenton Premium Outlets", city: "Ellenton", state: "FL", distanceMiles: 45.51, stock: [{ shortSku: sReg.shortSku, quantity: 1, status: "Available", asOf: "" }] }];
+
+  assert.equal(
+    buildAnfRestockMessage(colorway, skus, "RESTOCK", "", stores).message,
+    [
+      "Black · $85",
+      "",
+      "🛒 Online",
+      "   L Regular — 42",
+      "   Sold out: XS, S, M, XL, XXL Regular · M, L, XL, XXL Tall",
+      "🏬 In stores — 1 across 1",
+      "   Ellenton Premium Outlets · 46 mi",
+      "      S Regular — 1",
+      "",
+      "#122-6782-01837-906",
+    ].join("\n")
+  );
+  const allOut = skus.map((s) => ({ ...s, available: false, inventory: 0 }));
+  assert.match(buildAnfRestockMessage(colorway, allOut, "RESTOCK").message, /🛒 Online — all sold out/);
+});
+
+test("store location comes from ANF_STORE_LOCATION (never config.json)", () => {
+  assert.deepEqual(readStoreLocation({ ANF_STORE_LOCATION: "40.7128,-74.006", ANF_STORE_LOCATION_LABEL: "New York, NY" }), { latitude: 40.7128, longitude: -74.006, label: "New York, NY" });
+  assert.equal(readStoreLocation({}), null);
+  assert.equal(readStoreLocation({ ANF_STORE_LOCATION: "10001" }), null); // must be lat,lng
+});
+
+test("Discord embed follows the owner's template: author, linked title, thumbnail, 3 stock fields, footer", () => {
+  const col = parsePdp(fixture("anf-pdp-nyc-taxi.html"));
+  const colorway = col.colorways.find((c) => c.productId === HOME_ALONE)!;
+  const all = col.skus.filter((s) => s.productId === HOME_ALONE).map((s) =>
+    s.shortSku === "669193115" ? { ...s, inventory: 280, available: true } : s
+  );
+  const lReg = all.find((s) => s.shortSku === "669193115")!;
+  const xlReg = all.find((s) => s.size === "XL" && s.length === "Regular")!;
+  const stores = [
+    { storeNumber: "11419", name: "The Mall At Millenia", city: "Orlando", state: "FL", distanceMiles: 47.7, stock: [{ shortSku: xlReg.shortSku, quantity: 2, status: "Available", asOf: "" }] },
+    { storeNumber: "10974", name: "Brandon Exchange", city: "Brandon", state: "FL", distanceMiles: 23.6, stock: [{ shortSku: lReg.shortSku, quantity: 6, status: "Available", asOf: "" }] },
+  ];
+  const p = buildAnfDiscordPayload(colorway, [lReg, xlReg], "RESTOCK", stores, { allSkus: all }, new Date("2026-11-28T17:00:00Z")) as any;
+  const e = p.embeds[0];
+  assert.equal(p.username, "Abercrombie & Fitch");
+  assert.equal(e.author.name, "www.abercrombie.com");
+  assert.equal(e.title, "Men's Home Alone Crew Sweatshirt");
+  assert.equal(e.url, colorway.pdpUrl);
+  assert.equal(e.thumbnail.url, colorway.imageUrl);
+  assert.equal(e.description, "RESTOCK · Black · $85");
+  assert.deepEqual(e.fields.map((f: any) => f.name), ["Online Stock", "Instore Stock", "Sizes in Stock"]);
+  assert.equal(e.fields[0].value, `[L, Regular](${colorway.pdpUrl}) - 280 units\nSold out: XL Regular`);
+  assert.equal(e.fields[1].value, "**Brandon Exchange** - L, Regular - 6 Available\n**Mall at Millenia, Orlando** - XL, Regular - 2 Available");
+  assert.equal(e.fields[2].value, `[L, Regular](${colorway.pdpUrl})`);
+  assert.equal(e.footer.text, "Abercrombie & Fitch Monitor · #122-6782-01837-906");
+  assert.equal(e.timestamp, "2026-11-28T17:00:00.000Z");
+});
+
+test("Discord webhook URLs come only from env DISCORD_WEBHOOK_<LABEL>", () => {
+  assert.equal(discordWebhookFor("HOME_ALONE", { DISCORD_WEBHOOK_HOME_ALONE: "https://discord.com/api/webhooks/1/x" }), "https://discord.com/api/webhooks/1/x");
+  assert.equal(discordWebhookFor("HOME_ALONE", {}), undefined);
+});

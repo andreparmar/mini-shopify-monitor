@@ -621,6 +621,437 @@ def sync_shipping_to_railway(values=None):
             print(f"  ✗ Redeploy failed:\n{rd.stderr.strip()}")
 
 
+def sync_env_to_railway(pairs, what):
+    """Pushes KEY=VALUE pairs to Railway variables (no redeploy). Secrets stay off GitHub."""
+    pairs = {k: v for k, v in pairs.items() if v}
+    if not pairs:
+        return
+    if not questionary.confirm(f"Sync {what} to Railway now?", default=True).ask():
+        print(f"  (Not synced — the server won't have {what} until you sync.)")
+        return
+    result = subprocess.run(
+        ["railway", "variable", "set", *[f"{k}={v}" for k, v in pairs.items()], "--skip-deploys"],
+        capture_output=True, text=True, cwd=REPO_ROOT,
+    )
+    if result.returncode != 0:
+        print(f"  ✗ Railway sync failed:\n{result.stderr.strip()}")
+    else:
+        print(f"  ✓ {what} synced to Railway ({', '.join(pairs)}) — applies on next deploy")
+
+
+# ── Abercrombie & Fitch watches ──────────────────────────────────────────────
+
+ANF_DEFAULT_INTERVAL = 45
+ANF_DEFAULT_STORE_INTERVAL = 120
+ANF_ALL = "__ALL__"
+
+def anf_config(config):
+    return config.setdefault("anf", {"intervalSeconds": ANF_DEFAULT_INTERVAL, "watches": []})
+
+def run_anf_node(script, args, what):
+    """Runs a src/anf/*.ts helper (Node — it needs the Chrome-impersonating HTTP client)."""
+    print(f"  {what}...")
+    result = subprocess.run(
+        ["npx", "--no-install", "ts-node", "--transpile-only", f"src/anf/{script}", *args],
+        capture_output=True, text=True, cwd=REPO_ROOT,
+    )
+    if result.stderr.strip():
+        print(result.stderr.rstrip())
+    try:
+        return json.loads(result.stdout.strip().splitlines()[-1])
+    except Exception:
+        return {"kind": "error", "error": f"{script} produced no result (exit {result.returncode})"}
+
+def run_anf_lookup(query):
+    return run_anf_node("lookup.ts", [query], "Looking up on abercrombie.com (a few seconds per product page)")
+
+def sku_label(s):
+    return f"{s['size']} {s['length']}" if s.get("length") else s["size"]
+
+def format_anf_watch(w):
+    if w.get("sizeLabels"):
+        sizes = ", ".join(w["sizeLabels"])
+    else:
+        sizes = "/".join(w["sizes"]) if w["sizes"] else "all sizes"
+        if w["lengths"]:
+            sizes += " × " + "/".join(w["lengths"])
+    stores = ""
+    if w.get("stores"):
+        st = w["stores"]
+        picked = st["storeNumbers"]
+        names = [st.get("storeNames", {}).get(n, f"#{n}") for n in picked]
+        stores = "  + in-store: " + (", ".join(names) if names else f"all stores within {st['radiusMiles']} mi")
+    discord = f"  + Discord: {', '.join(w['discord'])}" if w.get("discord") else ""
+    return f"{w['name']}  [{sizes}]{stores}{discord}"
+
+def format_anf_candidate(c):
+    in_stock = sum(1 for s in c["skus"] if s["available"])
+    tag = "  [HIDDEN on site]" if c["hidden"] else ""
+    stock = "sold out" if in_stock == 0 else f"{in_stock}/{len(c['skus'])} sizes in stock"
+    color = f" — {c['color']}" if c["color"] else ""
+    return f"{c['name']}{color}  {c['price']}  ({stock}){tag}"
+
+def ordered_skus(c):
+    size_rank = {v: i for i, v in enumerate(c.get("sizes", []))}
+    len_rank = {v: i for i, v in enumerate(c.get("lengths", []))}
+    return sorted(c["skus"], key=lambda s: (len_rank.get(s.get("length"), 0), size_rank.get(s["size"], 99)))
+
+def pick_anf_candidate(result):
+    if result.get("kind") == "error":
+        print(f"  ✗ {result.get('error')}")
+        return None
+
+    if result["kind"] == "products":
+        products = result["products"]
+        if not products:
+            print("  ✗ No products found on that page.")
+            return None
+        choice = questionary.select(
+            "Pick a product:",
+            choices=[questionary.Choice(f"{p['name']}  {p['price']}", value=p) for p in products] + ["← Back"],
+        ).ask()
+        if not choice or choice == "← Back":
+            return None
+        return pick_anf_candidate(run_anf_lookup(choice["pdpUrl"]))
+
+    candidates = result["candidates"]
+    if not candidates:
+        print("  ✗ No colorways found.")
+        return None
+    choice = questionary.select(
+        "Pick the exact item/colorway:",
+        choices=[questionary.Choice(format_anf_candidate(c), value=c) for c in candidates] + ["← Back"],
+    ).ask()
+    if not choice or choice == "← Back":
+        return None
+    return choice
+
+def pick_anf_sizes(c):
+    """Returns ("all", []) | ("skus", [sku dicts]) | None if cancelled. Never silently 'any'."""
+    skus = ordered_skus(c)
+    choices = [questionary.Choice("★ All sizes — alert on ANY size (also covers sizes A&F adds later)", value=ANF_ALL)]
+    for s in skus:
+        stock = f"{s['inventory']} online" if s["available"] else "sold out online"
+        choices.append(questionary.Choice(f"{sku_label(s):<14} {stock}", value=s["shortSku"]))
+    print("  SPACE to check, ENTER to confirm.")
+    while True:
+        picked = questionary.checkbox("Sizes to watch:", choices=choices).ask()
+        if picked is None:
+            return None
+        if not picked:
+            print("  ✗ Nothing checked — check at least one size, or ★ All sizes. (Ctrl-C to cancel)")
+            continue
+        if ANF_ALL in picked:
+            return ("all", [])
+        return ("skus", [s for s in skus if s["shortSku"] in picked])
+
+def pick_anf_stores(config, pdp_url, short_skus):
+    """Zip → radius → 'All stores' or pick. Returns a stores dict, False to skip, None if cancelled."""
+    anf = anf_config(config)
+    zip_code = questionary.text("Zip code to search stores near:", default=read_env_file().get("ANF_STORE_ZIP", "")).ask()
+    if zip_code is None:
+        return None
+    zip_code = zip_code.strip()
+    if not zip_code:
+        return False
+    radius_raw = questionary.text("Search radius in miles:", default=str(anf.get("lastRadius", 75))).ask()
+    if radius_raw is None:
+        return None
+    try:
+        radius = max(5, int(radius_raw))
+    except Exception:
+        radius = 75
+
+    res = run_anf_node("storelist.ts", [zip_code, str(radius), pdp_url, ",".join(short_skus)], f"Finding A&F stores within {radius} mi of {zip_code}")
+    if res.get("kind") != "stores":
+        print(f"  ✗ Store lookup failed: {res.get('error')}")
+        return False
+    stores = res["stores"]
+    if not stores:
+        print(f"  ✗ No A&F stores within {radius} mi of {zip_code}. Try a bigger radius.")
+        return False
+
+    choices = [questionary.Choice(f"★ All {len(stores)} stores within {radius} mi (plus any that open later)", value=ANF_ALL)]
+    for st in stores:
+        now = f"  · {st['units']} of your sizes now" if st["units"] else ""
+        choices.append(questionary.Choice(f"{st['name']}, {st['state']} — {round(st['distanceMiles'])} mi{now}", value=st["storeNumber"]))
+    print("  SPACE to check, ENTER to confirm.")
+    while True:
+        picked = questionary.checkbox("Stores to watch:", choices=choices).ask()
+        if picked is None:
+            return None
+        if not picked:
+            print("  ✗ Nothing checked — check at least one store, or ★ All stores. (Ctrl-C to cancel)")
+            continue
+        break
+
+    anf["lastRadius"] = radius
+    loc = res["location"]
+    # Home location is personal and config.json is in a PUBLIC repo — keep it in .env/Railway.
+    env_pairs = {
+        "ANF_STORE_ZIP": zip_code,
+        "ANF_STORE_LOCATION": f"{loc['latitude']},{loc['longitude']}",
+        "ANF_STORE_LOCATION_LABEL": loc["label"],
+    }
+    write_env_file(env_pairs)
+    sync_env_to_railway({k: env_pairs[k] for k in ("ANF_STORE_LOCATION", "ANF_STORE_LOCATION_LABEL")}, "store location")
+    numbers = [] if ANF_ALL in picked else picked
+    return {
+        "radiusMiles": radius,
+        "storeNumbers": numbers,
+        "storeNames": {st["storeNumber"]: st["name"] for st in stores if st["storeNumber"] in numbers},
+    }
+
+DISCORD_WEBHOOK_RE = re.compile(r"^https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/webhooks/\d+/[\w-]+$")
+
+def saved_discord_labels():
+    return sorted(k[len("DISCORD_WEBHOOK_"):] for k in read_env_file() if k.startswith("DISCORD_WEBHOOK_"))
+
+def add_discord_webhook():
+    """Asks for a label + webhook URL, stores it in .env (+ Railway). Returns the label or None."""
+    label = questionary.text("Name this webhook (e.g. HOME_ALONE, MAIN, RESTOCKS):").ask()
+    if not label:
+        return None
+    label = re.sub(r"[^A-Z0-9_]", "_", label.strip().upper()).strip("_")
+    if not label:
+        print("  ✗ Use letters, numbers or _")
+        return None
+    url = questionary.text("Discord webhook URL (Server Settings → Integrations → Webhooks → Copy URL):").ask()
+    if not url:
+        return None
+    url = url.strip()
+    if not DISCORD_WEBHOOK_RE.match(url):
+        print("  ✗ That doesn't look like a Discord webhook URL (https://discord.com/api/webhooks/<id>/<token>)")
+        return None
+    key = f"DISCORD_WEBHOOK_{label}"
+    write_env_file({key: url})
+    print(f"  ✓ Saved as {key} in .env (never committed)")
+    if questionary.confirm("Send a test embed to it now?", default=True).ask():
+        r = subprocess.run(["npx", "--no-install", "ts-node", "--transpile-only", "src/anf/discordtest.ts", label],
+                           capture_output=True, text=True, cwd=REPO_ROOT)
+        print("  " + (r.stdout.strip() or r.stderr.strip()))
+    sync_env_to_railway({key: url}, f"webhook {label}")
+    return label
+
+def pick_anf_discord(current):
+    """Returns a list of webhook labels for a watch ([] = none), or None if cancelled.
+    Actions are a select menu (arrow + Enter) — a checkbox item for 'add' was too easy to miss."""
+    current = list(current or [])
+    while True:
+        labels = saved_discord_labels()
+        options = []
+        if current:
+            options.append(questionary.Choice(f"Keep current: {', '.join(current)}", value="keep"))
+        options.append(questionary.Choice("➕ Add a new Discord webhook", value="add"))
+        if labels:
+            options.append(questionary.Choice(f"Choose saved webhook(s): {', '.join(labels)}", value="pick"))
+        options.append(questionary.Choice("No Discord — phone (ntfy) alerts only", value="none"))
+
+        action = questionary.select("Discord alerts for this watch:", choices=options).ask()
+        if action is None:
+            return None
+        if action == "keep":
+            return current
+        if action == "none":
+            return []
+        if action == "add":
+            new = add_discord_webhook()
+            if new:
+                return sorted(set(current + [new]))
+            continue  # invalid/cancelled — show the menu again
+        if action == "pick":
+            picked = questionary.checkbox(
+                "Webhooks to send to (SPACE to check, ENTER to confirm):",
+                choices=[questionary.Choice(l, value=l, checked=l in current) for l in labels],
+            ).ask()
+            if picked is None:
+                return None
+            if picked:
+                return picked
+            print("  ✗ Nothing checked — pick at least one, or choose 'No Discord'.")
+
+def add_anf_watch(config):
+    print("\n  Search by product name (e.g. home alone crew sweatshirt), or paste the product URL.")
+    print("  (A&F's search doesn't index SKU numbers — use the name or the link.)")
+    query = questionary.text("Find:").ask()
+    if not query or not query.strip():
+        return
+
+    c = pick_anf_candidate(run_anf_lookup(query.strip()))
+    if not c:
+        return
+
+    picked = pick_anf_sizes(c)
+    if picked is None:
+        return
+    mode, skus = picked
+    watch = {"name": c["name"], "pdpUrl": c["pdpUrl"], "productId": c["productId"], "sizes": [], "lengths": []}
+    if mode == "skus":
+        watch["shortSkus"] = [s["shortSku"] for s in skus]
+        watch["sizeLabels"] = [sku_label(s) for s in skus]
+        size_rank = {v: i for i, v in enumerate(c.get("sizes", []))}
+        watch["sizes"] = sorted({s["size"] for s in skus}, key=lambda v: size_rank.get(v, 99))
+        watch["lengths"] = sorted({s["length"] for s in skus if s.get("length")})
+
+    if questionary.confirm("Also watch in-store stock near you?", default=True).ask():
+        store_skus = watch.get("shortSkus") or [s["shortSku"] for s in c["skus"]]
+        stores = pick_anf_stores(config, c["pdpUrl"], store_skus)
+        if stores is None:
+            return
+        if stores:
+            watch["stores"] = stores
+
+    discord = pick_anf_discord([])
+    if discord is None:
+        return
+    if discord:
+        watch["discord"] = discord
+
+    name = questionary.text("Watch name:", default=c["name"]).ask()
+    if not name:
+        return
+    watch["name"] = name.strip()
+
+    anf_config(config)["watches"].append(watch)
+    save_config(config)
+    print(f"  ✓ Watching {format_anf_watch(watch)}")
+
+def edit_anf_stores(config):
+    watches = anf_config(config)["watches"]
+    if not watches:
+        print("  No A&F watches.")
+        return
+    i = questionary.select(
+        "Set in-store watching for which watch?",
+        choices=[questionary.Choice(format_anf_watch(w), value=n) for n, w in enumerate(watches)] + ["← Back"],
+    ).ask()
+    if i is None or i == "← Back":
+        return
+    w = watches[i]
+    action = questionary.select("In-store:", choices=["Choose stores", "Turn off in-store for this watch", "← Back"]).ask()
+    if not action or action == "← Back":
+        return
+    if action.startswith("Turn off"):
+        w.pop("stores", None)
+        save_config(config)
+        print("  ✓ In-store watching off for this watch")
+        return
+    store_skus = w.get("shortSkus")
+    if not store_skus:
+        res = run_anf_lookup(w["pdpUrl"])
+        cand = next((c for c in res.get("candidates", []) if c["productId"] == w["productId"]), None)
+        if not cand:
+            print("  ✗ Could not read that product's sizes right now.")
+            return
+        store_skus = [s["shortSku"] for s in cand["skus"]]
+    stores = pick_anf_stores(config, w["pdpUrl"], store_skus)
+    if stores:
+        w["stores"] = stores
+        save_config(config)
+        print(f"  ✓ {format_anf_watch(w)}")
+
+def edit_anf_discord(config):
+    watches = anf_config(config)["watches"]
+    if not watches:
+        print("  No A&F watches.")
+        return
+    i = questionary.select(
+        "Discord webhooks for which watch?",
+        choices=[questionary.Choice(format_anf_watch(w), value=n) for n, w in enumerate(watches)] + ["← Back"],
+    ).ask()
+    if i is None or i == "← Back":
+        return
+    picked = pick_anf_discord(watches[i].get("discord", []))
+    if picked is None:
+        return
+    if picked:
+        watches[i]["discord"] = picked
+    else:
+        watches[i].pop("discord", None)
+    save_config(config)
+    print(f"  ✓ {format_anf_watch(watches[i])}")
+
+def edit_anf_discord_style(config):
+    anf = anf_config(config)
+    name = questionary.text("Bot name shown in Discord:", default=anf.get("discordUsername", "Abercrombie & Fitch")).ask()
+    if name is None:
+        return
+    print("  Use a PERMANENT image link (Discord attachment links expire after ~1 day).")
+    avatar = questionary.text("Bot avatar image URL (blank = Discord default):", default=anf.get("discordAvatarUrl", "")).ask()
+    if avatar is None:
+        return
+    anf["discordUsername"] = name.strip() or "Abercrombie & Fitch"
+    if avatar.strip():
+        if "cdn.discordapp.com/attachments/" in avatar and "ex=" in avatar:
+            print("  ⚠ That's an expiring Discord attachment link — the avatar will break once it expires.")
+        anf["discordAvatarUrl"] = avatar.strip()
+    else:
+        anf.pop("discordAvatarUrl", None)
+    save_config(config)
+    print("  ✓ Discord name/avatar saved")
+
+def remove_anf_watch(config):
+    watches = anf_config(config)["watches"]
+    if not watches:
+        print("  No A&F watches.")
+        return
+    choice = questionary.select(
+        "Remove which watch?",
+        choices=[questionary.Choice(format_anf_watch(w), value=i) for i, w in enumerate(watches)] + ["← Back"],
+    ).ask()
+    if choice is None or choice == "← Back":
+        return
+    removed = watches.pop(choice)
+    save_config(config)
+    print(f"  ✓ Removed {format_anf_watch(removed)}")
+
+def change_anf_interval(config, key, label, minimum, default):
+    anf = anf_config(config)
+    val = questionary.text(f"{label} — seconds between checks (min {minimum}):", default=str(anf.get(key, default))).ask()
+    try:
+        anf[key] = max(minimum, int(val))
+        save_config(config)
+        print(f"  ✓ {label} set to ~{anf[key]}s (randomized ±25% so it never looks robotic)")
+    except Exception:
+        print("  ✗ Invalid number — unchanged")
+
+def anf_menu(config):
+    while True:
+        # Re-read from disk every time: never save a stale in-memory copy over edits made
+        # elsewhere (another CLI window, a manual edit, a deploy prep).
+        config.clear()
+        config.update(load_config())
+        anf = anf_config(config)
+        print(f"\n  Abercrombie & Fitch — online every ~{anf['intervalSeconds']}s · in-store every ~{anf.get('storeIntervalSeconds', ANF_DEFAULT_STORE_INTERVAL)}s")
+        if anf["watches"]:
+            for i, w in enumerate(anf["watches"]):
+                print(f"    {i + 1}. {format_anf_watch(w)}")
+        else:
+            print("    (no watches yet)")
+
+        action = questionary.select(
+            "Action:",
+            choices=["Add watch", "In-store stores for a watch", "Discord webhooks for a watch", "Remove watch",
+                     "Online check speed", "In-store check speed", "Discord name & avatar", "← Back"],
+        ).ask()
+        if not action or action == "← Back":
+            break
+        elif action == "Add watch":
+            add_anf_watch(config)
+        elif action == "In-store stores for a watch":
+            edit_anf_stores(config)
+        elif action == "Discord webhooks for a watch":
+            edit_anf_discord(config)
+        elif action == "Discord name & avatar":
+            edit_anf_discord_style(config)
+        elif action == "Remove watch":
+            remove_anf_watch(config)
+        elif action == "Online check speed":
+            change_anf_interval(config, "intervalSeconds", "Online check", 20, ANF_DEFAULT_INTERVAL)
+        elif action == "In-store check speed":
+            change_anf_interval(config, "storeIntervalSeconds", "In-store check", 60, ANF_DEFAULT_STORE_INTERVAL)
+
+
 # ── Push to Railway ───────────────────────────────────────────────────────────
 
 def push_to_railway():
@@ -674,7 +1105,7 @@ def main():
 
         action = questionary.select(
             "What would you like to do?",
-            choices=["Add store", "Edit store", "Delete store", "Discover categories", "Cart link settings", "Shipping info", "Push to Railway", "Exit"],
+            choices=["Add store", "Edit store", "Delete store", "Discover categories", "A&F watches", "Cart link settings", "Shipping info", "Push to Railway", "Exit"],
         ).ask()
 
         if not action or action == "Exit":
@@ -688,6 +1119,8 @@ def main():
             delete_store(config)
         elif action == "Discover categories":
             discover_categories_flow(config)
+        elif action == "A&F watches":
+            anf_menu(config)
         elif action == "Cart link settings":
             edit_global_cart_links(config)
         elif action == "Shipping info":
