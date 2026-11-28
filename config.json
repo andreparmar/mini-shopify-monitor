@@ -71,7 +71,8 @@
         },
         "discord": [
           "HOME_ALONE"
-        ]
+        ],
+        "autoCart": true
       }
     ],
     "discordUsername": "Abercrombie & Fitch",
