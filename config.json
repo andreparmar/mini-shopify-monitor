@@ -34,11 +34,48 @@
           "type": "variant_id",
           "value": "43335298646105"
         }
-      ]
+      ],
+      "notifyNewProducts": true
     }
   ],
   "cartLinks": {
     "mode": "checkout",
     "quantity": 1
+  },
+  "anf": {
+    "intervalSeconds": 45,
+    "watches": [
+      {
+        "name": "Home Alone Crew Sweatshirt",
+        "pdpUrl": "https://www.abercrombie.com/shop/us/p/nyc-taxi-crew-sweatshirt-63899391?seq=02",
+        "productId": "63900086",
+        "sizes": [
+          "L",
+          "XL"
+        ],
+        "lengths": [
+          "Regular"
+        ],
+        "shortSkus": [
+          "669193115",
+          "672344033"
+        ],
+        "sizeLabels": [
+          "L Regular",
+          "XL Regular"
+        ],
+        "stores": {
+          "radiusMiles": 75,
+          "storeNumbers": [],
+          "storeNames": {}
+        },
+        "discord": [
+          "HOME_ALONE"
+        ]
+      }
+    ],
+    "discordUsername": "Abercrombie & Fitch",
+    "discordAvatarUrl": "https://cdn.discordapp.com/attachments/1562311513140891719/1576329600542187801/idpsSYcAuo_1795896656950.jpeg?ex=6b0c86d7&is=6b0b3557&hm=ba4683255459b8d608c8a80c1e2d749a9c99326031a1b2c93ab1cbe13dcc7554&",
+    "lastRadius": 75
   }
 }
