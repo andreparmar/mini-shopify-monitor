@@ -6,6 +6,7 @@ import { isChallengePage, normalizeSize, parsePdp, parseSearchPage, skuMatches, 
 import { backoffMs, evaluateStores, evaluateWatch, readStoreLocation } from "./monitor";
 import { buildAnfDiscordPayload, buildAnfPriceLine, buildAnfRestockMessage, discordWebhookFor } from "../notifier";
 import { parseStoreLocatorResponse } from "./stores";
+import { parseCollectionStockResponse } from "./stockapi";
 import type { AnfSku, AnfStateMap, AnfWatch } from "./types";
 
 // Fixtures are trimmed from a real recorded browsing session (2026-11-28).
@@ -286,4 +287,18 @@ test("Discord embed follows the owner's template: author, linked title, thumbnai
 test("Discord webhook URLs come only from env DISCORD_WEBHOOK_<LABEL>", () => {
   assert.equal(discordWebhookFor("HOME_ALONE", { DISCORD_WEBHOOK_HOME_ALONE: "https://discord.com/api/webhooks/1/x" }), "https://discord.com/api/webhooks/1/x");
   assert.equal(discordWebhookFor("HOME_ALONE", {}), undefined);
+});
+
+test("fast stock API: same SKUs, sizes, counts and prices as the product page", () => {
+  const fromPage = parsePdp(fixture("anf-pdp-nyc-taxi.html")).skus;
+  const fromApi = parseCollectionStockResponse(JSON.parse(fixture("anf-collection-api-nyc-taxi.json")));
+  assert.equal(fromApi.length, 36);
+  assert.deepEqual(fromApi, fromPage);
+});
+
+test("fast stock API: incomplete replies throw (so the monitor falls back to the page, never 'sold out')", () => {
+  assert.throws(() => parseCollectionStockResponse({ errors: [{ message: "PersistedQueryNotFound" }] }), /PersistedQueryNotFound/);
+  assert.throws(() => parseCollectionStockResponse({ data: { collection: { collectionApiSuccess: false } } }), /collectionApiSuccess=false/);
+  assert.throws(() => parseCollectionStockResponse({ data: { collection: { collectionApiSuccess: true, collection: { skus: [] } } } }), /no SKUs/);
+  assert.throws(() => parseCollectionStockResponse({}), /collectionApiSuccess=false|no skus/);
 });

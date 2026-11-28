@@ -77,6 +77,7 @@
     "discordUsername": "Abercrombie & Fitch",
     "discordAvatarUrl": "https://raw.githubusercontent.com/andreparmar/mini-shopify-monitor/master/assets/anf-avatar.jpg",
     "lastRadius": 75,
-    "storeIntervalSeconds": 120
+    "storeIntervalSeconds": 120,
+    "cacheBust": true
   }
 }

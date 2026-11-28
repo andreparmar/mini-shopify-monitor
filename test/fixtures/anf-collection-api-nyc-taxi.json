@@ -1,0 +1,1135 @@
+{
+ "data": {
+  "collection": {
+   "collectionApiSuccess": true,
+   "collection": {
+    "primarySizeArray": [
+     {
+      "value": "XS_p",
+      "label": "XS",
+      "sizeText": "XS"
+     },
+     {
+      "value": "S_p",
+      "label": "S",
+      "sizeText": "S"
+     },
+     {
+      "value": "M_p",
+      "label": "M",
+      "sizeText": "M"
+     },
+     {
+      "value": "L_p",
+      "label": "L",
+      "sizeText": "L"
+     },
+     {
+      "value": "XL_p",
+      "label": "XL",
+      "sizeText": "XL"
+     },
+     {
+      "value": "XXL_p",
+      "label": "XXL",
+      "sizeText": "XXL"
+     }
+    ],
+    "secondarySizeArray": [
+     {
+      "value": "Regular_s",
+      "label": "Regular",
+      "sizeText": "Regular"
+     },
+     {
+      "value": "Tall_s",
+      "label": "Tall",
+      "sizeText": "Tall"
+     }
+    ],
+    "skus": [
+     {
+      "inventory": 160,
+      "inventoryStatus": "Available",
+      "productId": "63899994",
+      "shortSku": "669876936",
+      "sizePrimary": "XL_p",
+      "sizeSecondary": "Regular_s",
+      "fullSizeLabel": "XL X Regular",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$63.75",
+        "description": "$63.75",
+        "variant": "member"
+       }
+      }
+     },
+     {
+      "inventory": 51,
+      "inventoryStatus": "Available",
+      "productId": "63899994",
+      "shortSku": "672021630",
+      "sizePrimary": "XXL_p",
+      "sizeSecondary": "Tall_s",
+      "fullSizeLabel": "XXL X Tall",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$63.75",
+        "description": "$63.75",
+        "variant": "member"
+       }
+      }
+     },
+     {
+      "inventory": 53,
+      "inventoryStatus": "Available",
+      "productId": "63899994",
+      "shortSku": "670846911",
+      "sizePrimary": "XS_p",
+      "sizeSecondary": "Regular_s",
+      "fullSizeLabel": "XS X Regular",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$63.75",
+        "description": "$63.75",
+        "variant": "member"
+       }
+      }
+     },
+     {
+      "inventory": 112,
+      "inventoryStatus": "Available",
+      "productId": "63899994",
+      "shortSku": "671370248",
+      "sizePrimary": "S_p",
+      "sizeSecondary": "Regular_s",
+      "fullSizeLabel": "S X Regular",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$63.75",
+        "description": "$63.75",
+        "variant": "member"
+       }
+      }
+     },
+     {
+      "inventory": 55,
+      "inventoryStatus": "Available",
+      "productId": "63899994",
+      "shortSku": "671770410",
+      "sizePrimary": "M_p",
+      "sizeSecondary": "Tall_s",
+      "fullSizeLabel": "M X Tall",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$63.75",
+        "description": "$63.75",
+        "variant": "member"
+       }
+      }
+     },
+     {
+      "inventory": 300,
+      "inventoryStatus": "Available",
+      "productId": "63899994",
+      "shortSku": "671504584",
+      "sizePrimary": "M_p",
+      "sizeSecondary": "Regular_s",
+      "fullSizeLabel": "M X Regular",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$63.75",
+        "description": "$63.75",
+        "variant": "member"
+       }
+      }
+     },
+     {
+      "inventory": 101,
+      "inventoryStatus": "Available",
+      "productId": "63899994",
+      "shortSku": "671360568",
+      "sizePrimary": "XL_p",
+      "sizeSecondary": "Tall_s",
+      "fullSizeLabel": "XL X Tall",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$63.75",
+        "description": "$63.75",
+        "variant": "member"
+       }
+      }
+     },
+     {
+      "inventory": 65,
+      "inventoryStatus": "Available",
+      "productId": "63899994",
+      "shortSku": "670729968",
+      "sizePrimary": "XXL_p",
+      "sizeSecondary": "Regular_s",
+      "fullSizeLabel": "XXL X Regular",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$63.75",
+        "description": "$63.75",
+        "variant": "member"
+       }
+      }
+     },
+     {
+      "inventory": 85,
+      "inventoryStatus": "Available",
+      "productId": "63899994",
+      "shortSku": "669491999",
+      "sizePrimary": "L_p",
+      "sizeSecondary": "Tall_s",
+      "fullSizeLabel": "L X Tall",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$63.75",
+        "description": "$63.75",
+        "variant": "member"
+       }
+      }
+     },
+     {
+      "inventory": 319,
+      "inventoryStatus": "Available",
+      "productId": "63899994",
+      "shortSku": "670452903",
+      "sizePrimary": "L_p",
+      "sizeSecondary": "Regular_s",
+      "fullSizeLabel": "L X Regular",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$63.75",
+        "description": "$63.75",
+        "variant": "member"
+       }
+      }
+     },
+     {
+      "inventory": 0,
+      "inventoryStatus": "Unavailable",
+      "productId": "63900086",
+      "shortSku": "671648182",
+      "sizePrimary": "S_p",
+      "sizeSecondary": "Regular_s",
+      "fullSizeLabel": "S X Regular",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": null,
+        "originalPrice": null,
+        "description": null,
+        "variant": null
+       }
+      }
+     },
+     {
+      "inventory": 0,
+      "inventoryStatus": "Unavailable",
+      "productId": "63900086",
+      "shortSku": "670843816",
+      "sizePrimary": "M_p",
+      "sizeSecondary": "Tall_s",
+      "fullSizeLabel": "M X Tall",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": null,
+        "originalPrice": null,
+        "description": null,
+        "variant": null
+       }
+      }
+     },
+     {
+      "inventory": 0,
+      "inventoryStatus": "Unavailable",
+      "productId": "63900086",
+      "shortSku": "671627947",
+      "sizePrimary": "XL_p",
+      "sizeSecondary": "Tall_s",
+      "fullSizeLabel": "XL X Tall",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": null,
+        "originalPrice": null,
+        "description": null,
+        "variant": null
+       }
+      }
+     },
+     {
+      "inventory": 0,
+      "inventoryStatus": "Unavailable",
+      "productId": "63900086",
+      "shortSku": "670756384",
+      "sizePrimary": "XXL_p",
+      "sizeSecondary": "Regular_s",
+      "fullSizeLabel": "XXL X Regular",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": null,
+        "originalPrice": null,
+        "description": null,
+        "variant": null
+       }
+      }
+     },
+     {
+      "inventory": 0,
+      "inventoryStatus": "Unavailable",
+      "productId": "63900086",
+      "shortSku": "672344033",
+      "sizePrimary": "XL_p",
+      "sizeSecondary": "Regular_s",
+      "fullSizeLabel": "XL X Regular",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": null,
+        "originalPrice": null,
+        "description": null,
+        "variant": null
+       }
+      }
+     },
+     {
+      "inventory": 0,
+      "inventoryStatus": "Unavailable",
+      "productId": "63900086",
+      "shortSku": "669799061",
+      "sizePrimary": "L_p",
+      "sizeSecondary": "Tall_s",
+      "fullSizeLabel": "L X Tall",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": null,
+        "originalPrice": null,
+        "description": null,
+        "variant": null
+       }
+      }
+     },
+     {
+      "inventory": 0,
+      "inventoryStatus": "Unavailable",
+      "productId": "63900086",
+      "shortSku": "671884767",
+      "sizePrimary": "M_p",
+      "sizeSecondary": "Regular_s",
+      "fullSizeLabel": "M X Regular",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": null,
+        "originalPrice": null,
+        "description": null,
+        "variant": null
+       }
+      }
+     },
+     {
+      "inventory": 0,
+      "inventoryStatus": "Unavailable",
+      "productId": "63900086",
+      "shortSku": "669577127",
+      "sizePrimary": "XS_p",
+      "sizeSecondary": "Regular_s",
+      "fullSizeLabel": "XS X Regular",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": null,
+        "originalPrice": null,
+        "description": null,
+        "variant": null
+       }
+      }
+     },
+     {
+      "inventory": 0,
+      "inventoryStatus": "Unavailable",
+      "productId": "63900086",
+      "shortSku": "672463518",
+      "sizePrimary": "XXL_p",
+      "sizeSecondary": "Tall_s",
+      "fullSizeLabel": "XXL X Tall",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": null,
+        "originalPrice": null,
+        "description": null,
+        "variant": null
+       }
+      }
+     },
+     {
+      "inventory": 0,
+      "inventoryStatus": "Unavailable",
+      "productId": "63900086",
+      "shortSku": "669193115",
+      "sizePrimary": "L_p",
+      "sizeSecondary": "Regular_s",
+      "fullSizeLabel": "L X Regular",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": null,
+        "originalPrice": null,
+        "description": null,
+        "variant": null
+       }
+      }
+     },
+     {
+      "inventory": 0,
+      "inventoryStatus": "Unavailable",
+      "productId": "63900143",
+      "shortSku": "669722267",
+      "sizePrimary": "XL_p",
+      "sizeSecondary": "Tall_s",
+      "fullSizeLabel": "XL X Tall",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$95",
+        "description": "$95",
+        "variant": "original",
+        "listPriceUSD": 95,
+        "offerPriceUSD": 95
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$71.25",
+        "description": "$71.25",
+        "variant": "member"
+       }
+      }
+     },
+     {
+      "inventory": 180,
+      "inventoryStatus": "Available",
+      "productId": "63900143",
+      "shortSku": "671296009",
+      "sizePrimary": "S_p",
+      "sizeSecondary": "Regular_s",
+      "fullSizeLabel": "S X Regular",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$95",
+        "description": "$95",
+        "variant": "original",
+        "listPriceUSD": 95,
+        "offerPriceUSD": 95
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$71.25",
+        "description": "$71.25",
+        "variant": "member"
+       }
+      }
+     },
+     {
+      "inventory": 290,
+      "inventoryStatus": "Available",
+      "productId": "63900143",
+      "shortSku": "669309000",
+      "sizePrimary": "XL_p",
+      "sizeSecondary": "Regular_s",
+      "fullSizeLabel": "XL X Regular",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$95",
+        "description": "$95",
+        "variant": "original",
+        "listPriceUSD": 95,
+        "offerPriceUSD": 95
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$71.25",
+        "description": "$71.25",
+        "variant": "member"
+       }
+      }
+     },
+     {
+      "inventory": 133,
+      "inventoryStatus": "Available",
+      "productId": "63900143",
+      "shortSku": "672591798",
+      "sizePrimary": "XXL_p",
+      "sizeSecondary": "Regular_s",
+      "fullSizeLabel": "XXL X Regular",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$95",
+        "description": "$95",
+        "variant": "original",
+        "listPriceUSD": 95,
+        "offerPriceUSD": 95
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$71.25",
+        "description": "$71.25",
+        "variant": "member"
+       }
+      }
+     },
+     {
+      "inventory": 0,
+      "inventoryStatus": "Unavailable",
+      "productId": "63900143",
+      "shortSku": "671245797",
+      "sizePrimary": "XXL_p",
+      "sizeSecondary": "Tall_s",
+      "fullSizeLabel": "XXL X Tall",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$95",
+        "description": "$95",
+        "variant": "original",
+        "listPriceUSD": 95,
+        "offerPriceUSD": 95
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$71.25",
+        "description": "$71.25",
+        "variant": "member"
+       }
+      }
+     },
+     {
+      "inventory": 44,
+      "inventoryStatus": "Available",
+      "productId": "63900143",
+      "shortSku": "669397863",
+      "sizePrimary": "L_p",
+      "sizeSecondary": "Tall_s",
+      "fullSizeLabel": "L X Tall",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$95",
+        "description": "$95",
+        "variant": "original",
+        "listPriceUSD": 95,
+        "offerPriceUSD": 95
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$71.25",
+        "description": "$71.25",
+        "variant": "member"
+       }
+      }
+     },
+     {
+      "inventory": 439,
+      "inventoryStatus": "Available",
+      "productId": "63900143",
+      "shortSku": "671625802",
+      "sizePrimary": "L_p",
+      "sizeSecondary": "Regular_s",
+      "fullSizeLabel": "L X Regular",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$95",
+        "description": "$95",
+        "variant": "original",
+        "listPriceUSD": 95,
+        "offerPriceUSD": 95
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$71.25",
+        "description": "$71.25",
+        "variant": "member"
+       }
+      }
+     },
+     {
+      "inventory": 121,
+      "inventoryStatus": "Available",
+      "productId": "63900143",
+      "shortSku": "669486495",
+      "sizePrimary": "XS_p",
+      "sizeSecondary": "Regular_s",
+      "fullSizeLabel": "XS X Regular",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$95",
+        "description": "$95",
+        "variant": "original",
+        "listPriceUSD": 95,
+        "offerPriceUSD": 95
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$71.25",
+        "description": "$71.25",
+        "variant": "member"
+       }
+      }
+     },
+     {
+      "inventory": 425,
+      "inventoryStatus": "Available",
+      "productId": "63900143",
+      "shortSku": "670565473",
+      "sizePrimary": "M_p",
+      "sizeSecondary": "Regular_s",
+      "fullSizeLabel": "M X Regular",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$95",
+        "description": "$95",
+        "variant": "original",
+        "listPriceUSD": 95,
+        "offerPriceUSD": 95
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$71.25",
+        "description": "$71.25",
+        "variant": "member"
+       }
+      }
+     },
+     {
+      "inventory": 10,
+      "inventoryStatus": "Available",
+      "productId": "63900143",
+      "shortSku": "671957452",
+      "sizePrimary": "M_p",
+      "sizeSecondary": "Tall_s",
+      "fullSizeLabel": "M X Tall",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$95",
+        "description": "$95",
+        "variant": "original",
+        "listPriceUSD": 95,
+        "offerPriceUSD": 95
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$71.25",
+        "description": "$71.25",
+        "variant": "member"
+       }
+      }
+     },
+     {
+      "inventory": 10,
+      "inventoryStatus": "Available",
+      "productId": "63900249",
+      "shortSku": "676064160",
+      "sizePrimary": "XXL_p",
+      "sizeSecondary": "Regular_s",
+      "fullSizeLabel": "XXL X Regular",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$63.75",
+        "description": "$63.75",
+        "variant": "member"
+       }
+      }
+     },
+     {
+      "inventory": 75,
+      "inventoryStatus": "Available",
+      "productId": "63900249",
+      "shortSku": "676064178",
+      "sizePrimary": "XS_p",
+      "sizeSecondary": "Regular_s",
+      "fullSizeLabel": "XS X Regular",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$63.75",
+        "description": "$63.75",
+        "variant": "member"
+       }
+      }
+     },
+     {
+      "inventory": 167,
+      "inventoryStatus": "Available",
+      "productId": "63900249",
+      "shortSku": "676064143",
+      "sizePrimary": "S_p",
+      "sizeSecondary": "Regular_s",
+      "fullSizeLabel": "S X Regular",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$63.75",
+        "description": "$63.75",
+        "variant": "member"
+       }
+      }
+     },
+     {
+      "inventory": 225,
+      "inventoryStatus": "Available",
+      "productId": "63900249",
+      "shortSku": "676064186",
+      "sizePrimary": "XL_p",
+      "sizeSecondary": "Regular_s",
+      "fullSizeLabel": "XL X Regular",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$63.75",
+        "description": "$63.75",
+        "variant": "member"
+       }
+      }
+     },
+     {
+      "inventory": 347,
+      "inventoryStatus": "Available",
+      "productId": "63900249",
+      "shortSku": "676064151",
+      "sizePrimary": "M_p",
+      "sizeSecondary": "Regular_s",
+      "fullSizeLabel": "M X Regular",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$63.75",
+        "description": "$63.75",
+        "variant": "member"
+       }
+      }
+     },
+     {
+      "inventory": 448,
+      "inventoryStatus": "Available",
+      "productId": "63900249",
+      "shortSku": "676064135",
+      "sizePrimary": "L_p",
+      "sizeSecondary": "Regular_s",
+      "fullSizeLabel": "L X Regular",
+      "preOrderEligible": false,
+      "prices": {
+       "__typename": "Prices",
+       "list": {
+        "__typename": "NewPrice",
+        "discountPrice": "",
+        "discountText": "",
+        "originalPrice": "$85",
+        "description": "$85",
+        "variant": "original",
+        "listPriceUSD": 85,
+        "offerPriceUSD": 85
+       },
+       "member": {
+        "__typename": "NewPrice",
+        "discountText": "Black Friday Price",
+        "originalPrice": "$63.75",
+        "description": "$63.75",
+        "variant": "member"
+       }
+      }
+     }
+    ]
+   }
+  }
+ }
+}

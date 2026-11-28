@@ -123,17 +123,13 @@ function readPrices(prices: any): Pick<AnfSku, "price" | "originalPrice" | "memb
   };
 }
 
-export function parsePdp(html: string): AnfCollection {
-  if (isChallengePage(html)) throw new AnfParseError("got the bot-challenge page, not the product page");
-
-  const state = readApolloState(html, PDP_STATE_KEY);
-  const col = rootQueryEntry(state.CACHE, "collection(")?.collection;
-  if (!col || !Array.isArray(col.skus)) throw new AnfParseError("product page has no collection/skus");
-
+// SKU list from a "collection" object — the same shape whether it came embedded in the
+// product page or straight from the CollectionSpecific GraphQL query.
+export function parseCollectionSkus(col: any): AnfSku[] {
+  if (!col || !Array.isArray(col.skus)) throw new AnfParseError("collection has no skus");
   const primary = sizeLabelMap(col.primarySizeArray);
   const secondary = sizeLabelMap(col.secondarySizeArray);
-
-  const skus: AnfSku[] = col.skus.map((s: any) => {
+  return col.skus.map((s: any) => {
     const inventory = Number(s.inventory ?? 0);
     const sizeSecondary = s.sizeSecondary ? String(s.sizeSecondary) : "";
     return {
@@ -148,6 +144,18 @@ export function parsePdp(html: string): AnfCollection {
       ...readPrices(s.prices),
     };
   });
+}
+
+export function parsePdp(html: string): AnfCollection {
+  if (isChallengePage(html)) throw new AnfParseError("got the bot-challenge page, not the product page");
+
+  const state = readApolloState(html, PDP_STATE_KEY);
+  const col = rootQueryEntry(state.CACHE, "collection(")?.collection;
+  if (!col || !Array.isArray(col.skus)) throw new AnfParseError("product page has no collection/skus");
+
+  const primary = sizeLabelMap(col.primarySizeArray);
+  const secondary = sizeLabelMap(col.secondarySizeArray);
+  const skus = parseCollectionSkus(col);
 
   const visible: any[] = col.products ?? [];
   const firstUrl = visible[0]?.productPageUrl ?? "";

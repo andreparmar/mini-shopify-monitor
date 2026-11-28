@@ -1,7 +1,8 @@
 import { loadState, saveState } from "../state";
 import { sendAnfHealthAlert, sendAnfRestockAlert, type AnfDiscordOptions } from "../notifier";
 import { AnfBlockedError, AnfClient } from "./http";
-import { parsePdp, watchCovers, withGridPosition } from "./parse";
+import { AnfParseError, parsePdp, watchCovers, withGridPosition } from "./parse";
+import { fetchCollectionStock } from "./stockapi";
 import { searchStoreStock, type AnfStoreStock } from "./stores";
 import type { AnfCollection, AnfColorway, AnfConfig, AnfSku, AnfStateMap, AnfWatch } from "./types";
 
@@ -10,6 +11,7 @@ const STORE_STATE_NAME = "anf-stores";
 const FAILURES_BEFORE_HEALTH_ALERT = 3;
 const DEFAULT_STORE_INTERVAL_S = 120;
 const STORE_DATA_FRESH_MS = 10 * 60_000; // attach store stock to online alerts if this recent
+const META_REFRESH_MS = 30 * 60_000; // re-read the product page for names/photos this often
 
 // After a block/error, stop hitting that endpoint for a while instead of polling straight
 // through it — hammering a soft block is how it becomes a hard IP ban.
@@ -166,6 +168,31 @@ function discordFor(config: AnfConfig, w: AnfWatch, col: AnfCollection | undefin
   };
 }
 
+// Tracks the fast stock API. Failures never stop alerts (the page fallback takes over);
+// this only tells you once when the fast path is down and once when it's back.
+class ApiHealth {
+  private failures = new Map<string, number>();
+
+  async note(key: string, err: unknown): Promise<void> {
+    const n = (this.failures.get(key) ?? 0) + 1;
+    this.failures.set(key, n);
+    console.warn(`[anf][online] fast stock API not used (${n}x): ${(err as Error).message} — using the product page`);
+    if (n === FAILURES_BEFORE_HEALTH_ALERT) {
+      await safeHealthAlert(
+        "A&F fast stock check is down",
+        "Using the slower product-page fallback — restock alerts still work, just a bit slower.\n" + (err as Error).message
+      );
+    }
+  }
+
+  async ok(key: string): Promise<void> {
+    if ((this.failures.get(key) ?? 0) >= FAILURES_BEFORE_HEALTH_ALERT) {
+      await safeHealthAlert("A&F fast stock check recovered", "Back on the fast backend stock check.");
+    }
+    this.failures.set(key, 0);
+  }
+}
+
 // ── Runner ───────────────────────────────────────────────────────────────────
 
 export async function runAnf(config: AnfConfig): Promise<void> {
@@ -176,6 +203,9 @@ export async function runAnf(config: AnfConfig): Promise<void> {
   const storeHealth = new Health("in-store");
   const missing = new Map<string, number>();
 
+  // Product-page metadata (names, photos, hidden colorways) per URL, refreshed every 30 min.
+  const pageMeta = new Map<string, { col: AnfCollection; at: number }>();
+  const apiHealth = new ApiHealth();
   // Latest page data per URL — the store loop needs each watch's SKUs, name and photo.
   const latest = new Map<string, AnfCollection>();
   // Latest store results per watch — attached to online alerts while fresh.
@@ -214,9 +244,40 @@ export async function runAnf(config: AnfConfig): Promise<void> {
       let collection: AnfCollection;
       let cacheNote = "";
       try {
-        const page = await client.getPage(config.cacheBust ? withGridPosition(url) : url);
-        collection = parsePdp(page.html);
-        cacheNote = ` (${page.ageSec !== null ? `page age ${page.ageSec}s, ` : ""}${page.xCache ?? "?"})`;
+        const meta = pageMeta.get(url);
+        const metaFresh = !!meta && Date.now() - meta.at < META_REFRESH_MS;
+        let apiSkus: AnfSku[] | null = null;
+
+        // Fast path: stock straight from A&F's backend (fresh, ~7 KB).
+        if (metaFresh) {
+          try {
+            const t0 = Date.now();
+            const skus = await fetchCollectionStock(client, meta!.col.collectionId, meta!.col.pageProductId, url);
+            const known = new Set(meta!.col.colorways.map((c) => c.productId));
+            if (skus.some((s) => !known.has(s.productId))) {
+              throw new AnfParseError("new colorway appeared — refreshing names/photos from the page");
+            }
+            if (!watches.every((w) => skus.some((s) => s.productId === w.productId))) {
+              throw new AnfParseError("a watched colorway is missing from the API reply — double-checking on the page");
+            }
+            apiSkus = skus;
+            cacheNote = ` (api ${Date.now() - t0}ms)`;
+            await apiHealth.ok(url);
+          } catch (err) {
+            if (err instanceof AnfBlockedError) throw err; // a block is handled by the normal backoff below
+            await apiHealth.note(url, err);
+          }
+        }
+
+        if (apiSkus) {
+          collection = { ...meta!.col, skus: apiSkus };
+        } else {
+          // Product page: names, photos, hidden colorways — and the fallback for stock.
+          const page = await client.getPage(config.cacheBust ? withGridPosition(url) : url);
+          collection = parsePdp(page.html);
+          pageMeta.set(url, { col: collection, at: Date.now() });
+          cacheNote = ` (page${metaFresh ? " fallback" : ""}, ${page.ageSec !== null ? `age ${page.ageSec}s, ` : ""}${page.xCache ?? "?"})`;
+        }
       } catch (err) {
         await onlineHealth.failed(url, err, client);
         continue;
