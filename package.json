@@ -14,7 +14,8 @@
     "anf-cachecheck": "ts-node --transpile-only src/anf/cachecheck.ts",
     "anf-stores": "ts-node --transpile-only src/anf/storecheck.ts",
     "anf-show": "ts-node --transpile-only src/anf/show.ts",
-    "anf-discord-test": "ts-node --transpile-only src/anf/discordtest.ts"
+    "anf-discord-test": "ts-node --transpile-only src/anf/discordtest.ts",
+    "anf-account": "ts-node --transpile-only src/anf/accountcheck.ts"
   },
   "dependencies": {
     "impit": "^0.14.9",

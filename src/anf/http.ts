@@ -51,6 +51,9 @@ class CookieJar {
     for (const attr of attrs) {
       const [k, v = ""] = attr.split("=").map((s) => s.trim());
       const key = k.toLowerCase();
+      // A&F responses also relay third-party cookies (e.g. Domain=richrelevance.com) —
+      // a browser would never send those back to abercrombie.com, so neither do we.
+      if (key === "domain" && !/(^|\.)abercrombie\.com$/i.test(v.replace(/^\./, ""))) return;
       if (key === "max-age") expiresAt = Date.now() + Number(v) * 1000;
       else if (key === "expires" && expiresAt === null) {
         const t = Date.parse(v);
@@ -127,9 +130,9 @@ export class AnfClient {
     };
   }
 
-  // XHR-style GraphQL POST to A&F's BFF, shaped like the site's own calls (same-origin
-  // CORS fetch, x-operation-name, x-mfe-dre page context). Call after getPage() on the
-  // referer PDP so the session cookies the page set ride along, as in a real browser.
+  // XHR-style GraphQL POST to A&F's product BFF, shaped like the site's own calls
+  // (same-origin CORS fetch, x-operation-name, x-mfe-dre page context). Call after
+  // getPage() on the referer PDP so the session cookies the page set ride along.
   async postGraphql(
     path: string,
     body: { operationName: string; variables: unknown; query: string },
@@ -146,35 +149,50 @@ export class AnfClient {
       app: "dre20",
       ...dreExtra,
     };
-    const res = await this.impit.fetch(`${ref.origin}${path}`, {
+    return this.postJson(path, body, refererPdpUrl, body.operationName, {
+      storeid: "undefined", // the site literally sends this
+      "x-mfe-dre": encodeURIComponent(JSON.stringify(dre)),
+      langid: "-1",
+    });
+  }
+
+  // Same-origin JSON POST (the site's fetch() shape). `body` may be a single GraphQL
+  // operation or a batched array — whatever the site itself sends for that call.
+  async postJson(
+    path: string,
+    body: unknown,
+    referer: string,
+    operationName: string,
+    extraHeaders: Record<string, string> = {}
+  ): Promise<any> {
+    const origin = new URL(referer).origin;
+    const res = await this.impit.fetch(`${origin}${path}`, {
       method: "POST",
       headers: {
-        "x-operation-name": body.operationName,
-        storeid: "undefined", // the site literally sends this
+        "x-operation-name": operationName,
+        ...extraHeaders,
         accept: "*/*",
         "content-type": "application/json",
-        "x-mfe-dre": encodeURIComponent(JSON.stringify(dre)),
-        langid: "-1",
-        Origin: ref.origin,
+        Origin: origin,
         "Sec-Fetch-Site": "same-origin",
         "Sec-Fetch-Mode": "cors",
         "Sec-Fetch-Dest": "empty",
-        Referer: refererPdpUrl,
+        Referer: referer,
       },
       body: JSON.stringify(body),
     });
     const text = await res.text();
     const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
     if (isChallengePage(text)) {
-      throw new AnfBlockedError(`bot challenge served for ${body.operationName}`, res.status, retryAfter);
+      throw new AnfBlockedError(`bot challenge served for ${operationName}`, res.status, retryAfter);
     }
     if (!res.ok) {
-      throw new AnfBlockedError(`HTTP ${res.status} for ${body.operationName}: ${text.slice(0, 200)}`, res.status, retryAfter);
+      throw new AnfBlockedError(`HTTP ${res.status} for ${operationName}: ${text.slice(0, 200)}`, res.status, retryAfter);
     }
     try {
       return JSON.parse(text);
     } catch {
-      throw new AnfBlockedError(`non-JSON reply for ${body.operationName}: ${text.slice(0, 200)}`, res.status, retryAfter);
+      throw new AnfBlockedError(`non-JSON reply for ${operationName}: ${text.slice(0, 200)}`, res.status, retryAfter);
     }
   }
 

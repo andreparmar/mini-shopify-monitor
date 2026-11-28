@@ -4,7 +4,8 @@ import { AnfBlockedError, AnfClient } from "./http";
 import { AnfParseError, parsePdp, watchCovers, withGridPosition } from "./parse";
 import { fetchCollectionStock } from "./stockapi";
 import { searchStoreStock, type AnfStoreStock } from "./stores";
-import type { AnfCollection, AnfColorway, AnfConfig, AnfSku, AnfStateMap, AnfWatch } from "./types";
+import { AnfAccount, AnfLoginRejectedError, readAccountCredentials } from "./account";
+import type { AnfCartOutcome, AnfCartResult, AnfCollection, AnfColorway, AnfConfig, AnfSku, AnfStateMap, AnfWatch } from "./types";
 
 const STATE_NAME = "anf";
 const STORE_STATE_NAME = "anf-stores";
@@ -12,6 +13,8 @@ const FAILURES_BEFORE_HEALTH_ALERT = 3;
 const DEFAULT_STORE_INTERVAL_S = 120;
 const STORE_DATA_FRESH_MS = 10 * 60_000; // attach store stock to online alerts if this recent
 const META_REFRESH_MS = 30 * 60_000; // re-read the product page for names/photos this often
+const ACCOUNT_CHECK_MS = 20 * 60_000; // "still signed in?" check for auto-cart, ±25%
+const AUTO_CART_TIMEOUT_MS = 25_000; // never hold a restock alert longer than this
 
 // After a block/error, stop hitting that endpoint for a while instead of polling straight
 // through it — hammering a soft block is how it becomes a hard IP ban.
@@ -104,7 +107,8 @@ function describeWatch(w: AnfWatch): string {
     ? ` + in-store (${w.stores.storeNumbers.length ? `${w.stores.storeNumbers.length} picked` : `all within ${w.stores.radiusMiles} mi`})`
     : "";
   const discord = w.discord?.length ? ` + Discord ${w.discord.join(",")}` : "";
-  return `${w.name} [${sizes}]${stores}${discord}`;
+  const cart = w.autoCart ? " + auto-cart" : "";
+  return `${w.name} [${sizes}]${stores}${discord}${cart}`;
 }
 
 export function watchKey(w: AnfWatch): string {
@@ -193,6 +197,91 @@ class ApiHealth {
   }
 }
 
+// ── Auto-cart ────────────────────────────────────────────────────────────────
+
+export interface CartAccount {
+  addToBag(shortSkus: string[], pdpUrl: string, quantity?: number): Promise<AnfCartOutcome[]>;
+}
+
+// Adds the newly available SKUs to your bag before the alert goes out. Never throws and
+// never takes longer than timeoutMs: the alert always sends, saying exactly what happened.
+export async function autoCart(
+  account: CartAccount | null,
+  unavailableReason: string,
+  skus: AnfSku[],
+  pdpUrl: string,
+  timeoutMs = AUTO_CART_TIMEOUT_MS
+): Promise<AnfCartResult> {
+  if (!account) return { outcomes: [], error: unavailableReason };
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const outcomes = await Promise.race([
+      account.addToBag(skus.map((s) => s.shortSku), pdpUrl, 1),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`A&F didn't answer within ${Math.round(timeoutMs / 1000)}s — check your bag`)), timeoutMs);
+      }),
+    ]);
+    return { outcomes };
+  } catch (err) {
+    return { outcomes: [], error: (err as Error).message };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Signs in for auto-cart (if any watch wants it) and keeps the session alive with a quiet
+// check every ~20 min. Wrong credentials stop it for good (retrying could lock the
+// account); blocks/network errors back off and retry.
+async function startAccount(config: AnfConfig): Promise<{ account: AnfAccount | null; reason: () => string }> {
+  const wanted = config.watches.filter((w) => w.autoCart);
+  if (wanted.length === 0) return { account: null, reason: () => "auto-cart is off for this watch" };
+
+  const creds = readAccountCredentials();
+  if (!creds) {
+    const reason = "ANF_EMAIL / ANF_PASSWORD aren't set on the server";
+    console.error(`[anf][account] auto-cart OFF — ${reason}`);
+    await safeHealthAlert("A&F auto-cart is OFF", `${reason}. Set them in cli.py → A&F watches → A&F account, then redeploy.`);
+    return { account: null, reason: () => reason };
+  }
+
+  const account = new AnfAccount(creds);
+  let failures = 0;
+  let announced = false;
+  const check = async () => {
+    try {
+      await account.ensureSignedIn();
+      if (failures >= 2) await safeHealthAlert("A&F auto-cart recovered", "Signed in to your A&F account again — restocks will be added to your bag.");
+      if (failures > 0 || !announced) {
+        console.log(`[anf][account] signed in (account ${account.userId}) — auto-cart on for ${wanted.length} watch(es)`);
+        announced = true;
+      }
+      failures = 0;
+      setTimeout(check, jitter(ACCOUNT_CHECK_MS));
+    } catch (err) {
+      failures++;
+      const msg = (err as Error).message;
+      if (err instanceof AnfLoginRejectedError) {
+        console.error(`[anf][account] auto-cart OFF — ${msg}`);
+        await safeHealthAlert("A&F auto-cart is OFF", `${msg}\nFix ANF_EMAIL / ANF_PASSWORD in cli.py → A&F watches → A&F account, then redeploy. (Not retrying, so the account can't get locked.)`);
+        return; // stop for good
+      }
+      const wait = backoffMs(failures, err instanceof AnfBlockedError ? err.retryAfterSec : null);
+      console.error(`[anf][account] sign-in check failed (${failures}x): ${msg} — retrying in ${Math.round(wait / 1000)}s`);
+      if (failures === 2) {
+        await safeHealthAlert("A&F auto-cart can't sign in", `Restock alerts still work, but items won't be added to your bag until this recovers.\n${msg}`);
+      }
+      setTimeout(check, wait);
+    }
+  };
+  // In the background: monitoring starts right away, and a restock that lands mid-sign-in
+  // simply joins the same sign-in attempt (AnfAccount shares one in-flight sign-in).
+  void check();
+  return {
+    account,
+    reason: () => account.rejectedReason ?? "not signed in to your A&F account",
+  };
+}
+
 // ── Runner ───────────────────────────────────────────────────────────────────
 
 export async function runAnf(config: AnfConfig): Promise<void> {
@@ -228,6 +317,8 @@ export async function runAnf(config: AnfConfig): Promise<void> {
       (config.cacheBust ? ", cache-bust on" : "")
   );
   for (const w of config.watches) console.log(`[anf]   • ${describeWatch(w)}`);
+
+  const acct = await startAccount(config);
 
   const byUrl = new Map<string, AnfWatch[]>();
   for (const w of config.watches) byUrl.set(w.pdpUrl, [...(byUrl.get(w.pdpUrl) ?? []), w]);
@@ -307,9 +398,17 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         if (ev.newlyAvailable.length > 0 && ev.colorway) {
           const fresh = latestStores.get(key);
           const stores = watch.stores && fresh && Date.now() - fresh.at < STORE_DATA_FRESH_MS ? fresh.stores : undefined;
+          // Into your bag first, so it's already there when you tap the alert.
+          let cart: AnfCartResult | undefined;
+          if (watch.autoCart) {
+            const t0 = Date.now();
+            cart = await autoCart(acct.account, acct.reason(), ev.newlyAvailable, watch.pdpUrl);
+            const what = cart.error ?? cart.outcomes.map((o) => `${o.shortSku} ${o.status}${o.status === "failed" ? ` (${o.reason})` : ""}`).join(", ");
+            console.log(`[anf][cart] ${watch.name} — ${what} (${Date.now() - t0}ms)`);
+          }
           try {
             await sendAnfRestockAlert(
-              ev.colorway, ev.newlyAvailable, ev.firstSighting ? "IN STOCK" : "RESTOCK", "", stores, discordFor(config, watch, collection)
+              ev.colorway, ev.newlyAvailable, ev.firstSighting ? "IN STOCK" : "RESTOCK", "", stores, discordFor(config, watch, collection), cart
             );
           } catch (err) {
             alerted = false;

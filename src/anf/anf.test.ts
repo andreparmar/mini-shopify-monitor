@@ -302,3 +302,111 @@ test("fast stock API: incomplete replies throw (so the monitor falls back to the
   assert.throws(() => parseCollectionStockResponse({ data: { collection: { collectionApiSuccess: true, collection: { skus: [] } } } }), /no SKUs/);
   assert.throws(() => parseCollectionStockResponse({}), /collectionApiSuccess=false|no skus/);
 });
+
+// ── Auto-cart (replies shaped exactly like the recorded signed-in session, IDs faked) ──
+
+import { parseAddToBag, parseBag, parseLoginResponse, parseUserState, readAccountCredentials, AnfLoginRejectedError, AnfCartError } from "./account";
+import { autoCart, type CartAccount } from "./monitor";
+import { anfCartSucceeded, buildAnfCartLines, ANF_BAG_URL } from "../notifier";
+
+test("sign-in: success reads the account id; a rejection is a hard stop (never retried)", () => {
+  const ok = [{ data: { login: { success: true, userId: "11111111111", isPasswordUpdateRequired: false, mfaRequiredForAssociates: false, errors: null } } }];
+  assert.equal(parseLoginResponse(ok).userId, "11111111111");
+
+  const bad = [{ data: { login: { success: false, userId: null, errors: [{ message: { key: "ERR_LOGON", value: "Email or password is incorrect" }, status: 401 }] } } }];
+  assert.throws(() => parseLoginResponse(bad), (e: unknown) => e instanceof AnfLoginRejectedError && /incorrect/.test((e as Error).message));
+
+  const reset = [{ data: { login: { success: true, userId: "1", isPasswordUpdateRequired: true, errors: null } } }];
+  assert.throws(() => parseLoginResponse(reset), AnfLoginRejectedError);
+
+  // A missing/garbled reply is NOT a rejection (could be a block) — it may be retried.
+  assert.throws(() => parseLoginResponse({}), (e: unknown) => !(e instanceof AnfLoginRejectedError));
+});
+
+test("signed-in check: reads userState.isLoggedIn, and a reply without it throws (never 'signed in')", () => {
+  assert.equal(parseUserState([{ data: { userState: { isLoggedIn: true } } }]), true);
+  assert.equal(parseUserState([{ data: { userState: { isLoggedIn: false } } }]), false);
+  assert.throws(() => parseUserState([{ data: {} }]));
+});
+
+test("bag: lines with sku, orderItemId, quantity; HTML entities in names decoded", () => {
+  const lines = parseBag({
+    data: { bagItems: { items: [
+      { item: { productContent: { name: "5&quot; 3-Pack Boxer Briefs", size: "M", color: "Black", shortSku: "665496830", orderItemId: "1", quantity: 1 } } },
+      { item: { productContent: { name: "Home Alone Crew Sweatshirt", size: "L", color: "Black", shortSku: "669193115", orderItemId: "2", quantity: 1 } } },
+    ] } },
+  });
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0].name, '5" 3-Pack Boxer Briefs');
+  assert.deepEqual(lines[1], { shortSku: "669193115", orderItemId: "2", quantity: 1, name: "Home Alone Crew Sweatshirt", size: "L", color: "Black" });
+  assert.deepEqual(parseBag({ data: { bagItems: { items: [] } } }), []);
+  assert.throws(() => parseBag({ data: {} }));
+});
+
+test("add to bag: success needs units actually added; refusals carry A&F's reason", () => {
+  assert.equal(parseAddToBag([{ data: { addToBagRequest: { success: true, responseData: { cartUnitsAdded: 1, orderSubtotal: 85 }, errors: null } } }]).unitsAdded, 1);
+  assert.throws(
+    () => parseAddToBag([{ data: { addToBagRequest: { success: false, responseData: null, errors: [{ message: { key: "OOS", value: "This item is out of stock" } }] } } }]),
+    (e: unknown) => e instanceof AnfCartError && /out of stock/.test((e as Error).message)
+  );
+  assert.throws(() => parseAddToBag([{ data: { addToBagRequest: { success: true, responseData: { cartUnitsAdded: 0 }, errors: null } } }]), AnfCartError);
+});
+
+test("account credentials come only from env ANF_EMAIL / ANF_PASSWORD", () => {
+  assert.equal(readAccountCredentials({}), null);
+  assert.equal(readAccountCredentials({ ANF_EMAIL: "a@b.c" }), null);
+  assert.deepEqual(readAccountCredentials({ ANF_EMAIL: " a@b.c ", ANF_PASSWORD: "pw" }), { email: "a@b.c", password: "pw" });
+});
+
+const L = { shortSku: "669193115", size: "L", length: "Regular" } as AnfSku;
+const XL = { shortSku: "672344033", size: "XL", length: "Regular" } as AnfSku;
+
+test("autoCart: never throws, reports per-SKU outcomes, a missing account, or a timeout", async () => {
+  const fake: CartAccount = { addToBag: async (skus) => skus.map((s) => (s === L.shortSku ? { shortSku: s, status: "added" as const, units: 1 } : { shortSku: s, status: "already" as const, units: 1 })) };
+  assert.deepEqual(await autoCart(fake, "", [L, XL], "https://x"), {
+    outcomes: [{ shortSku: L.shortSku, status: "added", units: 1 }, { shortSku: XL.shortSku, status: "already", units: 1 }],
+  });
+
+  assert.deepEqual(await autoCart(null, "ANF_EMAIL / ANF_PASSWORD aren't set on the server", [L], "https://x"), {
+    outcomes: [], error: "ANF_EMAIL / ANF_PASSWORD aren't set on the server",
+  });
+
+  const boom: CartAccount = { addToBag: async () => { throw new Error("bot challenge served for addToBagRequest"); } };
+  assert.match((await autoCart(boom, "", [L], "https://x")).error!, /bot challenge/);
+
+  const slow: CartAccount = { addToBag: () => new Promise(() => {}) };
+  assert.match((await autoCart(slow, "", [L], "https://x", 20)).error!, /didn't answer/);
+});
+
+test("restock alert with auto-cart: bag line first, title says IN YOUR BAG, tap opens the bag", () => {
+  const col = parsePdp(fixture("anf-pdp-nyc-taxi.html"));
+  const colorway = col.colorways.find((c) => c.productId === HOME_ALONE)!;
+  const skus = col.skus.filter((s) => s.productId === HOME_ALONE && s.length === "Regular" && (s.size === "L" || s.size === "XL"));
+  const cart = { outcomes: [
+    { shortSku: skus[0].shortSku, status: "added" as const, units: 1 },
+    { shortSku: skus[1].shortSku, status: "failed" as const, reason: "A&F refused the add: out of stock" },
+  ] };
+  const msg = buildAnfRestockMessage(colorway, skus, "RESTOCK", "", undefined, cart);
+  assert.match(msg.title, /^🛍️ IN YOUR BAG · RESTOCK · Home Alone/);
+  assert.equal(msg.click, ANF_BAG_URL);
+  assert.equal(msg.actions![0].label, "Bag");
+  const body = msg.message.split("\n");
+  assert.equal(body[2], `🛍️ Added to your bag — ${skus[0].size} Regular`);
+  assert.equal(body[3], `⚠️ Couldn't add ${skus[1].size} Regular — A&F refused the add: out of stock. Add it yourself.`);
+
+  // Nothing carted → normal alert: product first, no "IN YOUR BAG".
+  const failed = buildAnfRestockMessage(colorway, skus, "RESTOCK", "", undefined, { outcomes: [], error: "not signed in to your A&F account" });
+  assert.doesNotMatch(failed.title, /IN YOUR BAG/);
+  assert.equal(failed.click, colorway.pdpUrl);
+  assert.match(failed.message, /⚠️ Auto-cart didn't run — not signed in to your A&F account\. Add it yourself\./);
+
+  // No auto-cart on the watch → message unchanged from before.
+  assert.equal(buildAnfRestockMessage(colorway, skus, "RESTOCK").message, buildAnfRestockMessage(colorway, skus, "RESTOCK", "", undefined, undefined).message);
+});
+
+test("cart lines: 'already in your bag' when it was there before (never added twice)", () => {
+  assert.deepEqual(buildAnfCartLines({ outcomes: [{ shortSku: L.shortSku, status: "already", units: 1 }] }, [L]), ["🛍️ Already in your bag — L Regular"]);
+  assert.equal(anfCartSucceeded({ outcomes: [{ shortSku: L.shortSku, status: "already", units: 1 }] }), true);
+  assert.equal(anfCartSucceeded({ outcomes: [{ shortSku: L.shortSku, status: "failed", reason: "x" }] }), false);
+  assert.equal(anfCartSucceeded(undefined), false);
+});

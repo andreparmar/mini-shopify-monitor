@@ -682,7 +682,8 @@ def format_anf_watch(w):
         names = [st.get("storeNames", {}).get(n, f"#{n}") for n in picked]
         stores = "  + in-store: " + (", ".join(names) if names else f"all stores within {st['radiusMiles']} mi")
     discord = f"  + Discord: {', '.join(w['discord'])}" if w.get("discord") else ""
-    return f"{w['name']}  [{sizes}]{stores}{discord}"
+    cart = "  + auto-cart" if w.get("autoCart") else ""
+    return f"{w['name']}  [{sizes}]{stores}{discord}{cart}"
 
 def format_anf_candidate(c):
     in_stock = sum(1 for s in c["skus"] if s["available"])
@@ -907,6 +908,9 @@ def add_anf_watch(config):
     if discord:
         watch["discord"] = discord
 
+    if ask_anf_auto_cart(default=anf_account_saved()):
+        watch["autoCart"] = True
+
     name = questionary.text("Watch name:", default=c["name"]).ask()
     if not name:
         return
@@ -990,6 +994,99 @@ def edit_anf_discord_style(config):
     save_config(config)
     print("  ✓ Discord name/avatar saved")
 
+# ── A&F account (auto-cart) ──────────────────────────────────────────────────
+# The server signs in to YOUR A&F account and, on an online restock, adds the size to your
+# bag. A&F's bag lives on the account, so it's there when you open the alert on your phone.
+# Email + password live in .env + Railway variables only — the repo is public.
+
+def anf_account_saved():
+    env = read_env_file()
+    return bool(env.get("ANF_EMAIL") and env.get("ANF_PASSWORD"))
+
+def mask_email(email):
+    user, _, domain = email.partition("@")
+    return f"{user[:2]}{'•' * max(1, len(user) - 2)}@{domain}" if domain else "•••"
+
+def ask_anf_auto_cart(default):
+    """Asks whether a watch should auto-add to bag. Returns True/False."""
+    if not anf_account_saved():
+        print("  (Auto-cart needs your A&F sign-in: A&F watches → A&F account. You can turn it on later.)")
+    return bool(questionary.confirm("Auto-add to your A&F bag when it restocks online? (1 of each restocked size)", default=default).ask())
+
+def check_anf_account(roundtrip=False):
+    res = run_anf_node("accountcheck.ts", ["roundtrip"] if roundtrip else [],
+                       "Adding + removing a test item in your bag" if roundtrip else "Signing in to A&F")
+    if res.get("kind") != "ok":
+        print(f"  ✗ {res.get('error', 'sign-in check failed')}")
+        return False
+    return True
+
+def edit_anf_account(config):
+    env = read_env_file()
+    if env.get("ANF_EMAIL"):
+        print(f"\n  Signed-in account: {mask_email(env['ANF_EMAIL'])}  (password {'saved' if env.get('ANF_PASSWORD') else 'MISSING'})")
+    else:
+        print("\n  No A&F account saved — auto-cart is off until you add one.")
+    print("  The server signs in as you and adds restocks to YOUR bag; you open the alert and check out.")
+    action = questionary.select(
+        "Account:",
+        choices=["Set email + password", "Test sign-in (changes nothing)", "Test add-to-bag (adds + removes a cheap tee)",
+                 "Sync account to Railway", "Remove account", "← Back"],
+    ).ask()
+    if not action or action == "← Back":
+        return
+    if action == "Set email + password":
+        email = questionary.text("A&F account email:", default=env.get("ANF_EMAIL", "")).ask()
+        if not email or "@" not in email:
+            print("  ✗ Not saved — that's not an email.")
+            return
+        password = questionary.password("A&F password (hidden):").ask()
+        if not password:
+            print("  ✗ Not saved — no password entered.")
+            return
+        if password != password.strip() or "\n" in password:
+            print("  ✗ Not saved — passwords with leading/trailing spaces can't be stored in .env safely.")
+            return
+        write_env_file({"ANF_EMAIL": email.strip(), "ANF_PASSWORD": password})
+        if check_anf_account():
+            sync_env_to_railway({"ANF_EMAIL": email.strip(), "ANF_PASSWORD": password}, "your A&F sign-in")
+        else:
+            print("  Saved locally, NOT synced — fix the sign-in first (wrong details would make the server stop auto-cart).")
+    elif action == "Test sign-in (changes nothing)":
+        if check_anf_account():
+            print("  ✓ Sign-in works")
+    elif action.startswith("Test add-to-bag"):
+        if check_anf_account(roundtrip=True):
+            print("  ✓ Auto-cart works end to end on your account")
+    elif action == "Sync account to Railway":
+        if not anf_account_saved():
+            print("  ✗ Nothing saved to sync.")
+            return
+        sync_env_to_railway({"ANF_EMAIL": env["ANF_EMAIL"], "ANF_PASSWORD": env["ANF_PASSWORD"]}, "your A&F sign-in")
+    elif action == "Remove account":
+        if not questionary.confirm("Remove your A&F sign-in from .env? (Railway keeps it until you delete it there)", default=False).ask():
+            return
+        write_env_file({"ANF_EMAIL": "", "ANF_PASSWORD": ""})
+        print("  ✓ Removed locally. To remove from the server: railway variable delete ANF_EMAIL ANF_PASSWORD")
+
+def edit_anf_auto_cart(config):
+    watches = anf_config(config)["watches"]
+    if not watches:
+        print("  No A&F watches.")
+        return
+    i = questionary.select(
+        "Auto-cart for which watch?",
+        choices=[questionary.Choice(format_anf_watch(w), value=n) for n, w in enumerate(watches)] + ["← Back"],
+    ).ask()
+    if i is None or i == "← Back":
+        return
+    if ask_anf_auto_cart(default=not watches[i].get("autoCart", False)):
+        watches[i]["autoCart"] = True
+    else:
+        watches[i].pop("autoCart", None)
+    save_config(config)
+    print(f"  ✓ {format_anf_watch(watches[i])}")
+
 def remove_anf_watch(config):
     watches = anf_config(config)["watches"]
     if not watches:
@@ -1031,8 +1128,9 @@ def anf_menu(config):
 
         action = questionary.select(
             "Action:",
-            choices=["Add watch", "In-store stores for a watch", "Discord webhooks for a watch", "Remove watch",
-                     "Online check speed", "In-store check speed", "Discord name & avatar", "← Back"],
+            choices=["Add watch", "In-store stores for a watch", "Discord webhooks for a watch", "Auto-cart for a watch",
+                     "Remove watch", "Online check speed", "In-store check speed", "Discord name & avatar",
+                     "A&F account (auto-cart sign-in)", "← Back"],
         ).ask()
         if not action or action == "← Back":
             break
@@ -1044,6 +1142,10 @@ def anf_menu(config):
             edit_anf_discord(config)
         elif action == "Discord name & avatar":
             edit_anf_discord_style(config)
+        elif action == "Auto-cart for a watch":
+            edit_anf_auto_cart(config)
+        elif action.startswith("A&F account"):
+            edit_anf_account(config)
         elif action == "Remove watch":
             remove_anf_watch(config)
         elif action == "Online check speed":
@@ -1111,7 +1213,7 @@ def push_preflight():
         private.append("a Discord webhook URL")
     if re.search(r'"(latitude|longitude)"\s*:', text):
         private.append("map coordinates")
-    for key in ("ANF_STORE_LOCATION", "ANF_STORE_ZIP"):
+    for key in ("ANF_STORE_LOCATION", "ANF_STORE_ZIP", "ANF_EMAIL", "ANF_PASSWORD"):
         val = env.get(key, "").strip()
         if val and val in text:
             private.append(f"your {key}")
@@ -1143,6 +1245,8 @@ def push_preflight():
         needed.update(f"DISCORD_WEBHOOK_{l}" for l in w.get("discord", []))
         if w.get("stores"):
             needed.add("ANF_STORE_LOCATION")
+        if w.get("autoCart"):
+            needed.update({"ANF_EMAIL", "ANF_PASSWORD"})
     names = railway_var_names()
     if names is None:
         print("  ⚠ Couldn't read Railway variables (railway CLI not logged in/linked) — skipping that check.")

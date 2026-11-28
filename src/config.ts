@@ -44,6 +44,9 @@ function validateAnf(anf: AnfConfig | undefined): void {
     if (w.discord !== undefined && (!Array.isArray(w.discord) || w.discord.some((d) => !/^[A-Z0-9_]+$/.test(d)))) {
       throw new Error(`${label} discord must be a list of labels like ["HOME_ALONE"] (A-Z, 0-9, _)`);
     }
+    if (w.autoCart !== undefined && typeof w.autoCart !== "boolean") {
+      throw new Error(`${label} autoCart must be true or false`);
+    }
     if (w.stores) {
       const st = w.stores;
       if (!Number.isFinite(st.radiusMiles) || st.radiusMiles <= 0) throw new Error(`${label} stores.radiusMiles must be > 0`);

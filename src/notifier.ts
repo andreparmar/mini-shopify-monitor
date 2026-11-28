@@ -1,6 +1,6 @@
 import { buildPlainCartUrl, buildPrefilledCartUrl } from "./cartLinks";
 import type { CartLinksConfig, CheckoutDetails, VariantState } from "./types";
-import type { AnfColorway, AnfSku } from "./anf/types";
+import type { AnfCartResult, AnfColorway, AnfSku } from "./anf/types";
 import type { AnfStoreStock } from "./anf/stores";
 
 const NTFY_TOPIC = process.env.NTFY_TOPIC!;
@@ -148,9 +148,9 @@ export function buildAnfPriceLine(sku: AnfSku | undefined): string {
   return parts.filter(Boolean).join(" · ");
 }
 
-// Your own logged-in phone session: after tapping into the product and adding to bag,
-// these jump straight to the bag / checkout. (A&F has no add-to-cart link — adding is a
-// POST — so a notification can't pre-fill the bag the way a Shopify cart permalink does.)
+// Your own logged-in phone session: jump straight to the bag / checkout. A&F has no
+// add-to-cart link (adding is a POST), so a link alone can't fill the bag — auto-cart
+// (src/anf/account.ts) does the add on the server, into the same account's bag.
 export const ANF_BAG_URL = "https://www.abercrombie.com/shop/OrderItemDisplayView?storeId=10051&catalogId=10901&langId=-1&orderStatus=P";
 export const ANF_CHECKOUT_URL = "https://www.abercrombie.com/shop/OrderCheckoutDisplayView?storeId=10051&catalogId=10901&langId=-1&usePURXCheckout=E";
 
@@ -201,22 +201,51 @@ export type AnfAlertKind = "RESTOCK" | "IN STOCK" | "IN STORE";
 //      International Plaza, Tampa — 38 · 35 mi
 //
 //   #124-5787-00798-900
+// Auto-cart lines for the alert, e.g.
+//   🛍️ Added to your bag — L Regular
+//   🛍️ Already in your bag — XL Regular
+//   ⚠️ Couldn't add XXL Regular — A&F refused the add: … Add it yourself.
+export function buildAnfCartLines(cart: AnfCartResult, skus: AnfSku[]): string[] {
+  const name = (shortSku: string) => {
+    const sku = skus.find((s) => s.shortSku === shortSku);
+    return sku ? anfSizeName(sku) : `SKU ${shortSku}`;
+  };
+  if (cart.error) return [`⚠️ Auto-cart didn't run — ${cart.error}. Add it yourself.`];
+  const lines: string[] = [];
+  const added = cart.outcomes.filter((o) => o.status === "added").map((o) => name(o.shortSku));
+  const already = cart.outcomes.filter((o) => o.status === "already").map((o) => name(o.shortSku));
+  if (added.length) lines.push(`🛍️ Added to your bag — ${added.join(", ")}`);
+  if (already.length) lines.push(`🛍️ Already in your bag — ${already.join(", ")}`);
+  for (const o of cart.outcomes) {
+    if (o.status === "failed") lines.push(`⚠️ Couldn't add ${name(o.shortSku)} — ${o.reason}. Add it yourself.`);
+  }
+  return lines;
+}
+
+export function anfCartSucceeded(cart: AnfCartResult | undefined): boolean {
+  return !!cart && !cart.error && cart.outcomes.some((o) => o.status !== "failed");
+}
+
 export function buildAnfRestockMessage(
   colorway: AnfColorway,
   skus: AnfSku[],
   kind: AnfAlertKind | boolean,
   titlePrefix = "",
-  stores?: AnfStoreStock[]
+  stores?: AnfStoreStock[],
+  cart?: AnfCartResult
 ): Omit<NtfyJsonMessage, "topic"> {
   const event: AnfAlertKind = typeof kind === "boolean" ? (kind ? "IN STOCK" : "RESTOCK") : kind;
   const multi = skus.length > 1;
   const lines: string[] = [];
   const IND = "   ";
+  const inBag = anfCartSucceeded(cart);
 
   // Header: the size goes up front only when there's exactly one; with several, each
   // size gets its own line below.
   lines.push([multi ? "" : anfSizeName(skus[0]), titleCase(colorway.color), priceShort(skus[0])].filter(Boolean).join(" · "));
   lines.push("");
+  // Auto-cart result goes first — it's the thing to act on.
+  if (cart) lines.push(...buildAnfCartLines(cart, skus), "");
 
   if (!multi) {
     lines.push(`🛒 Online — ${onlineText(skus[0])}`);
@@ -259,17 +288,17 @@ export function buildAnfRestockMessage(
   const itemNo = colorway.kicId.replace(/^KIC_/, "");
   if (itemNo) lines.push("", `#${itemNo}`);
 
+  const productAction = { action: "view" as const, label: "Open product", url: colorway.pdpUrl };
+  const bagAction = { action: "view" as const, label: "Bag", url: ANF_BAG_URL };
+  const checkoutAction = { action: "view" as const, label: "Checkout", url: ANF_CHECKOUT_URL };
   const msg: Omit<NtfyJsonMessage, "topic"> = {
-    title: `${titlePrefix}${event} · ${colorway.name}`,
+    // When it's already in your bag, tapping the alert opens the bag (signed in on your phone).
+    title: `${titlePrefix}${inBag ? "🛍️ IN YOUR BAG · " : ""}${event} · ${colorway.name}`,
     message: lines.join("\n"),
     priority: 5,
     tags: ["rotating_light", "shirt"],
-    click: colorway.pdpUrl,
-    actions: [
-      { action: "view", label: "Open product", url: colorway.pdpUrl },
-      { action: "view", label: "Bag", url: ANF_BAG_URL },
-      { action: "view", label: "Checkout", url: ANF_CHECKOUT_URL },
-    ],
+    click: inBag ? ANF_BAG_URL : colorway.pdpUrl,
+    actions: inBag ? [bagAction, checkoutAction, productAction] : [productAction, bagAction, checkoutAction],
   };
   if (colorway.imageUrl) {
     msg.attach = colorway.imageUrl;
@@ -418,9 +447,10 @@ export async function sendAnfRestockAlert(
   isFirstSighting: AnfAlertKind | boolean,
   titlePrefix = "",
   stores?: AnfStoreStock[],
-  discord?: AnfDiscordOptions
+  discord?: AnfDiscordOptions,
+  cart?: AnfCartResult // ntfy only — your bag is personal; Discord channels may be shared
 ): Promise<void> {
-  const msg = buildAnfRestockMessage(colorway, skus, isFirstSighting, titlePrefix, stores);
+  const msg = buildAnfRestockMessage(colorway, skus, isFirstSighting, titlePrefix, stores, cart);
   await publishJson(msg); // primary channel — throws so the monitor retries on the next check
   console.log(`[anf][SENT] ${msg.title} — ${skus.map(anfSizeName).join(", ")}`);
   if (discord?.labels.length) {

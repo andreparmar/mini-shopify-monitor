@@ -76,6 +76,9 @@ export interface AnfWatch {
   // Discord webhook labels to ALSO send this watch's alerts to. Each label resolves to the
   // env var DISCORD_WEBHOOK_<LABEL> (webhook URLs are secrets — never in config.json).
   discord?: string[];
+  // On an online restock, add the restocked size(s) (1 each) to YOUR A&F bag, signed in
+  // with ANF_EMAIL / ANF_PASSWORD (env only). Open the alert → the item is in your bag.
+  autoCart?: boolean;
 }
 
 export interface AnfConfig {
@@ -96,3 +99,15 @@ export interface AnfSkuState {
 }
 
 export type AnfStateMap = Record<string, AnfSkuState>; // keyed by shortSku
+
+// What auto-cart did for one SKU.
+export type AnfCartOutcome =
+  | { shortSku: string; status: "added"; units: number }
+  | { shortSku: string; status: "already"; units: number } // already in the bag — not added twice
+  | { shortSku: string; status: "failed"; reason: string };
+
+// Attached to a restock alert: per-SKU outcomes, or why auto-cart couldn't run at all.
+export interface AnfCartResult {
+  outcomes: AnfCartOutcome[];
+  error?: string;
+}

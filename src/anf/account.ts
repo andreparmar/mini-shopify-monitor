@@ -1,0 +1,330 @@
+// Your A&F account, signed in on the server, so a restock can be added straight to YOUR bag.
+//
+// A&F's bag is server-side and belongs to the account (WebSphere Commerce "pending order"),
+// not to a browser. Whatever this session adds shows up in the bag on your phone or laptop
+// the moment you open the site signed in as the same account.
+//
+// Every call below is captured from a real signed-in session (WRAITH, 2026-11-28):
+//   sign in      POST /api/bff/customer  LOGIN_MUTATION (email, password, keepMeSignedIn, doMergeBag)
+//   still in?    POST /api/bff/customer  ROUTE_LOADER_USER_STATE_QUERY → userState.isLoggedIn
+//   bag          POST /api/bff/checkout  FetchMiniBag → bagItems.items[].item.productContent
+//   add          POST /api/bff/product   addToBagRequest(shortSku, quantity)
+// Sign-in carries no captcha (reCAPTCHA only loads on the checkout page) and every auth
+// cookie (WC_AUTHENTICATION_*, ANF_AUTH, …) is set by the server, not by page JavaScript.
+//
+// This session is separate from the stock-polling one: it stays quiet (sign in, an
+// occasional "still signed in?" check, adds on restock), so polling volume never touches
+// your account, and a polling block/reset never signs you out.
+
+import { AnfClient } from "./http";
+import type { AnfCartOutcome } from "./types";
+
+const ORIGIN = "https://www.abercrombie.com";
+const HOME_URL = `${ORIGIN}/shop/us`;
+const STD_PARAMS = "storeId=10051&catalogId=10901&langId=-1&brand=anf&store=a-us&country=US";
+const CUSTOMER_BFF = `/api/bff/customer?brand=anf&catalogId=10901&country=US&langId=-1&store=a-us&storeId=10051`;
+const CHECKOUT_BFF = `/api/bff/checkout?brand=anf&catalogId=10901&country=US&langId=-1&page=mini&store=a-us&storeId=10051`;
+const CHECKOUT_HEADERS = { "graphql-client-name": "checkout-mfe", "graphql-client-version": "8.0.0" };
+
+export const LOGIN_MUTATION = `mutation LOGIN_MUTATION($email: String!, $password: String!, $keepMeSignedIn: Boolean, $isLoyaltyConversionTermsAccepted: Boolean, $doMergeBag: Boolean, $fastEnrollCampaignId: String) {
+  login(
+    email: $email
+    password: $password
+    keepMeSignedIn: $keepMeSignedIn
+    isLoyaltyConversionTermsAccepted: $isLoyaltyConversionTermsAccepted
+    doMergeBag: $doMergeBag
+    fastEnrollCampaignId: $fastEnrollCampaignId
+  ) {
+    success
+    userId
+    isPasswordUpdateRequired
+    mfaRequiredForAssociates
+    errors {
+      ...error
+      __typename
+    }
+    __typename
+  }
+}
+
+fragment error on Error {
+  message {
+    key
+    value
+    __typename
+  }
+  status
+  __typename
+}
+`;
+
+export const USER_STATE_QUERY = `query ROUTE_LOADER_USER_STATE_QUERY {
+  userState {
+    isLoggedIn
+    __typename
+  }
+}
+`;
+
+// The site's FetchMiniBag, trimmed to what we read (the BFF runs any valid query text).
+export const BAG_QUERY = `query FetchMiniBag {
+  bagItems {
+    items {
+      item {
+        productContent {
+          name
+          size
+          color
+          shortSku
+          orderItemId
+          quantity
+          __typename
+        }
+        __typename
+      }
+      __typename
+    }
+    __typename
+  }
+}
+`;
+
+export const ADD_TO_BAG_MUTATION = `mutation addToBagRequest($shortSku: String!, $quantity: Int!) {
+  addToBagRequest(shortSku: $shortSku, quantity: $quantity) {
+    success
+    responseData {
+      cartUnitsAdded
+      orderSubtotal
+      __typename
+    }
+    errors {
+      message {
+        key
+        value
+        __typename
+      }
+      status
+      __typename
+    }
+    __typename
+  }
+}
+`;
+
+// ── Errors ───────────────────────────────────────────────────────────────────
+
+// A&F said no to the credentials themselves (wrong password, locked, reset required).
+// Retrying would only risk locking the account, so the caller stops until fixed.
+export class AnfLoginRejectedError extends Error {}
+
+export class AnfCartError extends Error {}
+
+// ── Pure response parsers (unit-tested against recorded replies) ─────────────
+
+// The site batches customer calls, so replies are usually [ {data…} ]; accept both.
+function first(json: any): any {
+  return Array.isArray(json) ? json[0] : json;
+}
+
+function errorText(errors: any): string | null {
+  if (!Array.isArray(errors) || errors.length === 0) return null;
+  const e = errors[0];
+  return String(e?.message?.value ?? e?.message?.key ?? e?.message ?? "unknown error");
+}
+
+export function parseLoginResponse(json: any): { userId: string } {
+  const r = first(json);
+  const gqlErr = errorText(r?.errors);
+  const login = r?.data?.login;
+  if (!login) throw new Error(`sign-in reply had no result${gqlErr ? `: ${gqlErr}` : ""}`);
+  if (login.success !== true) {
+    throw new AnfLoginRejectedError(`A&F rejected the sign-in: ${errorText(login.errors) ?? gqlErr ?? "no reason given"}`);
+  }
+  if (login.isPasswordUpdateRequired) {
+    throw new AnfLoginRejectedError("A&F requires a password update on this account — sign in on the site once and set a new password");
+  }
+  return { userId: String(login.userId ?? "") };
+}
+
+export function parseUserState(json: any): boolean {
+  const r = first(json);
+  const v = r?.data?.userState?.isLoggedIn;
+  if (typeof v !== "boolean") throw new Error(`sign-in check had no answer${errorText(r?.errors) ? `: ${errorText(r.errors)}` : ""}`);
+  return v;
+}
+
+export interface AnfBagLine {
+  shortSku: string;
+  orderItemId: string;
+  quantity: number;
+  name: string;
+  size: string;
+  color: string;
+}
+
+export function parseBag(json: any): AnfBagLine[] {
+  const r = first(json);
+  const items = r?.data?.bagItems?.items;
+  if (!Array.isArray(items)) throw new Error(`bag reply had no item list${errorText(r?.errors) ? `: ${errorText(r.errors)}` : ""}`);
+  return items
+    .map((x: any) => x?.item?.productContent)
+    .filter(Boolean)
+    .map((p: any) => ({
+      shortSku: String(p.shortSku ?? ""),
+      orderItemId: String(p.orderItemId ?? ""),
+      quantity: Number(p.quantity ?? 0),
+      name: String(p.name ?? "").replace(/&quot;/g, '"').replace(/&amp;/g, "&"),
+      size: String(p.size ?? ""),
+      color: String(p.color ?? ""),
+    }));
+}
+
+export function parseAddToBag(json: any): { unitsAdded: number } {
+  const r = first(json);
+  const res = r?.data?.addToBagRequest;
+  if (!res) throw new AnfCartError(`add-to-bag reply had no result${errorText(r?.errors) ? `: ${errorText(r.errors)}` : ""}`);
+  if (res.success !== true) throw new AnfCartError(`A&F refused the add: ${errorText(res.errors) ?? "no reason given"}`);
+  const unitsAdded = Number(res.responseData?.cartUnitsAdded ?? 0);
+  if (!(unitsAdded > 0)) throw new AnfCartError("A&F answered success but added 0 units (likely sold out again)");
+  return { unitsAdded };
+}
+
+// ── Credentials ──────────────────────────────────────────────────────────────
+
+// ANF_EMAIL / ANF_PASSWORD — env only (Railway variables / local .env). Never config.json:
+// the repo is public.
+export function readAccountCredentials(env = process.env): { email: string; password: string } | null {
+  const email = (env.ANF_EMAIL ?? "").trim();
+  const password = env.ANF_PASSWORD ?? "";
+  return email && password ? { email, password } : null;
+}
+
+// ── Session ──────────────────────────────────────────────────────────────────
+
+export class AnfAccount {
+  private client = new AnfClient();
+  private signingIn: Promise<void> | null = null;
+  private signedInAt = 0;
+  private rejected: string | null = null; // set once A&F rejects the credentials
+  userId: string | null = null;
+
+  constructor(private readonly creds: { email: string; password: string }) {}
+
+  // Why sign-in is permanently off (bad credentials), or null.
+  get rejectedReason(): string | null {
+    return this.rejected;
+  }
+
+  // Signs in from scratch: home page first (picks up the session cookies a browser gets),
+  // then the sign-in call. Concurrent callers share one attempt.
+  async signIn(): Promise<void> {
+    if (this.rejected) throw new AnfLoginRejectedError(this.rejected);
+    if (!this.signingIn) {
+      this.signingIn = (async () => {
+        try {
+          this.client.reset();
+          await this.client.getPage(HOME_URL);
+          const json = await this.client.postJson(
+            CUSTOMER_BFF,
+            [
+              {
+                operationName: "LOGIN_MUTATION",
+                variables: { email: this.creds.email, password: this.creds.password, keepMeSignedIn: true, doMergeBag: true },
+                query: LOGIN_MUTATION,
+              },
+            ],
+            HOME_URL,
+            "LOGIN_MUTATION"
+          );
+          const { userId } = parseLoginResponse(json);
+          this.userId = userId;
+          this.signedInAt = Date.now();
+        } catch (err) {
+          if (err instanceof AnfLoginRejectedError) this.rejected = err.message;
+          throw err;
+        } finally {
+          this.signingIn = null;
+        }
+      })();
+    }
+    return this.signingIn;
+  }
+
+  async isSignedIn(): Promise<boolean> {
+    if (!this.signedInAt) return false;
+    const json = await this.client.postJson(
+      `/api/bff/customer?storeId=10051&catalogId=10901&langId=-1`,
+      [{ operationName: "ROUTE_LOADER_USER_STATE_QUERY", variables: {}, query: USER_STATE_QUERY }],
+      `${ORIGIN}/shop/us`,
+      "ROUTE_LOADER_USER_STATE_QUERY",
+      { storeid: "10051", catalogid: "10901", langid: "-1" }
+    );
+    return parseUserState(json);
+  }
+
+  // Confirms the session is signed in (re-signing in if A&F dropped it). Must pass before
+  // any add: adding while signed out would put the item in an invisible guest bag here.
+  async ensureSignedIn(): Promise<void> {
+    if (await this.isSignedIn().catch(() => false)) return;
+    await this.signIn();
+    if (!(await this.isSignedIn())) throw new Error("signed in, but A&F still reports this session as signed out");
+  }
+
+  async bag(): Promise<AnfBagLine[]> {
+    const json = await this.client.postJson(
+      CHECKOUT_BFF,
+      { operationName: "FetchMiniBag", variables: {}, query: BAG_QUERY },
+      HOME_URL,
+      "FetchMiniBag",
+      CHECKOUT_HEADERS
+    );
+    return parseBag(json);
+  }
+
+  // Adds each SKU (qty each) to the account's bag, skipping any already in it so a
+  // flicker restock or a redeploy never stacks duplicates. Never throws per-SKU: the
+  // outcome list says exactly what happened to each one.
+  async addToBag(shortSkus: string[], pdpUrl: string, quantity = 1): Promise<AnfCartOutcome[]> {
+    await this.ensureSignedIn();
+    const inBag = await this.bag();
+    const out: AnfCartOutcome[] = [];
+    for (const shortSku of shortSkus) {
+      const have = inBag.filter((l) => l.shortSku === shortSku).reduce((a, l) => a + l.quantity, 0);
+      if (have > 0) {
+        out.push({ shortSku, status: "already", units: have });
+        continue;
+      }
+      try {
+        const pdp = new URL(pdpUrl);
+        const json = await this.client.postJson(
+          `/api/bff/product?${pdp.searchParams.toString() ? `${pdp.searchParams.toString()}&` : ""}${STD_PARAMS}&urlRoot=/shop/us&currency=USD`,
+          [{ operationName: "addToBagRequest", variables: { shortSku, quantity }, query: ADD_TO_BAG_MUTATION }],
+          pdpUrl,
+          "addToBagRequest"
+        );
+        out.push({ shortSku, status: "added", units: parseAddToBag(json).unitsAdded });
+      } catch (err) {
+        out.push({ shortSku, status: "failed", reason: (err as Error).message });
+      }
+    }
+    return out;
+  }
+
+  // For the local test script only: removes one bag line (the site's RemoveBagItem).
+  async removeLine(orderItemId: string): Promise<void> {
+    const json = await this.client.postJson(
+      `/api/bff/checkout?brand=anf&catalogId=10901&country=US&filter=condensedDetails&langId=-1&orderStatus=P&page=bag&store=a-us&storeId=10051`,
+      {
+        operationName: "RemoveBagItem",
+        variables: { orderItemId },
+        query: `mutation RemoveBagItem($orderItemId: String!) {\n  removeBagItem(orderItemId: $orderItemId) {\n    bagItems {\n      items {\n        item {\n          productContent {\n            shortSku\n            orderItemId\n            __typename\n          }\n          __typename\n        }\n        __typename\n      }\n      __typename\n    }\n    __typename\n  }\n}\n`,
+      },
+      `${ORIGIN}/shop/OrderItemDisplayView?storeId=10051&catalogId=10901&langId=-1&orderStatus=P`,
+      "RemoveBagItem",
+      CHECKOUT_HEADERS
+    );
+    const r = first(json);
+    if (!r?.data?.removeBagItem) throw new Error(`remove failed${errorText(r?.errors) ? `: ${errorText(r.errors)}` : ""}`);
+  }
+}
+
