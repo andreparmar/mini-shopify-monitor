@@ -4,6 +4,8 @@
 //   npm run anf-hidden                 scan (resumes automatically if stopped)
 //   npm run anf-hidden -- --fresh      start over
 //   npm run anf-hidden -- --limit 20   only check the first 20 families (quick test)
+//   npm run anf-hidden -- --depts mens-graphic-tees-tops,mens-hoodies-and-sweatshirts-tops --name sweats-graphics
+//                                       just those categories (reuses families the full scan already checked)
 //
 // Run it from your Mac, not Railway: it uses a different IP than the live monitor, so a
 // scan can never put the monitor at risk. Paced ~3-5s per request; stops on any 429/403.
@@ -14,7 +16,7 @@ import path from "path";
 import { AnfBlockedError, AnfClient } from "./http";
 import { ANF_ORIGIN, parseCategoryMeta, parsePdp } from "./parse";
 
-const DEPARTMENTS = [
+const ALL_MENS = [
   "mens-tops--1", "mens-bottoms--1", "mens-coats-and-jackets", "mens-sweatshirts-and-sweatpants",
   "mens-activewear", "mens-accessories", "mens-shoes", "mens-swim", "mens-sleep", "mens-underwear",
   "mens-suits", "mens-clearance",
@@ -42,8 +44,13 @@ interface Progress {
   hidden: HiddenColorway[];
 }
 
-const OUT_JSON = path.join(process.cwd(), "data", "anf-hidden-mens.json");
-const OUT_TXT = path.join(process.cwd(), "data", "anf-hidden-mens.txt");
+const argv = process.argv.slice(2);
+const argVal = (flag: string) => (argv.includes(flag) ? argv[argv.indexOf(flag) + 1] : undefined);
+const DEPARTMENTS = argVal("--depts")?.split(",").map((d) => d.trim()).filter(Boolean) ?? ALL_MENS;
+const NAME = (argVal("--name") ?? "mens").replace(/[^a-z0-9-]/gi, "");
+const OUT_JSON = path.join(process.cwd(), "data", `anf-hidden-${NAME}.json`);
+const OUT_TXT = path.join(process.cwd(), "data", `anf-hidden-${NAME}.txt`);
+const FULL_JSON = path.join(process.cwd(), "data", "anf-hidden-mens.json"); // reuse cache for targeted scans
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const pace = () => sleep(3000 + Math.random() * 2000); // ~3-5 s, never a fixed rhythm
 
@@ -72,7 +79,7 @@ function save(p: Progress): void {
   fs.writeFileSync(OUT_JSON, JSON.stringify(p, null, 1));
   const rows = [...p.hidden].sort((a, b) => b.onlineUnits - a.onlineUnits || a.name.localeCompare(b.name));
   const lines = [
-    `A&F men's — hidden colorways (sold out / removed from the site)`,
+    `A&F ${NAME} — hidden colorways (sold out / removed from the site) · categories: ${DEPARTMENTS.join(", ")}`,
     `${rows.length} found across ${Object.keys(p.checked).length} product families checked (scan started ${p.startedAt})`,
     "",
   ];
@@ -88,11 +95,11 @@ function save(p: Progress): void {
 }
 
 async function main() {
-  const args = process.argv.slice(2);
-  const fresh = args.includes("--fresh");
-  const limitIdx = args.indexOf("--limit");
-  const limit = limitIdx >= 0 ? Number(args[limitIdx + 1]) : Infinity;
+  const fresh = argv.includes("--fresh");
+  const limit = argVal("--limit") ? Number(argVal("--limit")) : Infinity;
   const p = load(fresh);
+  // A targeted scan reuses families the full men's scan already checked — no repeat requests.
+  const cache: Progress | null = NAME !== "mens" && fs.existsSync(FULL_JSON) ? JSON.parse(fs.readFileSync(FULL_JSON, "utf-8")) : null;
   const client = new AnfClient();
 
   try {
@@ -128,6 +135,17 @@ async function main() {
     }
 
     // 2) Each family: backend query → hidden colorway ids → page read only if any are hidden.
+    let reused = 0;
+    for (const f of Object.values(p.families)) {
+      if (p.checked[f.collectionId] !== undefined || !cache || cache.checked[f.collectionId] === undefined) continue;
+      p.checked[f.collectionId] = cache.checked[f.collectionId];
+      p.hidden.push(...cache.hidden.filter((h) => h.collectionId === f.collectionId).map((h) => ({ ...h, dept: f.dept })));
+      reused++;
+    }
+    if (reused) {
+      console.log(`[families] reused ${reused} already-checked families from the full men's scan`);
+      save(p);
+    }
     const todo = Object.values(p.families).filter((f) => p.checked[f.collectionId] === undefined).slice(0, limit);
     console.log(`[families] ${todo.length} to check (${Object.keys(p.checked).length} already done) — ~${Math.round((todo.length * 4.5) / 60)} min+`);
     let n = 0;
