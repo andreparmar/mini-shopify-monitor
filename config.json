@@ -27,9 +27,17 @@
           "XL Regular"
         ],
         "stores": {
-          "radiusMiles": 75,
-          "storeNumbers": [],
-          "storeNames": {}
+          "radiusMiles": 55,
+          "storeNumbers": [
+            "10974",
+            "11409",
+            "11419"
+          ],
+          "storeNames": {
+            "10974": "Brandon Exchange",
+            "11409": "International Plaza, Tampa",
+            "11419": "Mall at Millenia, Orlando"
+          }
         },
         "discord": [
           "HOME_ALONE"
@@ -40,7 +48,7 @@
     ],
     "discordUsername": "Abercrombie & Fitch",
     "discordAvatarUrl": "https://raw.githubusercontent.com/andreparmar/mini-shopify-monitor/master/assets/anf-avatar.jpg",
-    "lastRadius": 75,
+    "lastRadius": 55,
     "storeIntervalSeconds": 185,
     "cacheBust": true,
     "intervalRangeSeconds": [
