@@ -1,0 +1,30 @@
+# Fly.io config — outbound-only worker. No [http_service]/[[services]] on purpose:
+# nothing listens for traffic, so Fly never auto-stops the machine (it runs 24/7)
+# and no public IP is needed. Run EXACTLY ONE machine: deploy with --ha=false.
+#
+# Secrets (NTFY_TOPIC, NTFY_TOPIC_ANF, DISCORD_WEBHOOK_*, ANF_STORE_LOCATION, …) are set
+# with `fly secrets set` — never in this file (the repo is public).
+
+app = "mini-shopify-monitor-ap"
+primary_region = "iad"          # Ashburn — cheapest always-on region per Fly's pricing page
+kill_signal = "SIGINT"
+kill_timeout = "5s"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  NODE_ENV = "production"
+
+# 1 GB volume for /app/data: stock memory survives deploys (no repeat alerts).
+[mounts]
+  source = "monitor_data"
+  destination = "/app/data"
+
+# Cheapest machine: measured peak ~74 MB, steady ~25-30 MB.
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
+
+[[restart]]
+  policy = "always"

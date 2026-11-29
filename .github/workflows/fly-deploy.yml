@@ -1,0 +1,43 @@
+# Auto-deploy to Fly.io on every push to master (official Fly guide:
+# https://docs.fly.io/launch/continuous-deployment-with-github-actions).
+# Needs the repo secret FLY_API_TOKEN (a deploy token scoped to this app).
+# Secrets are never exposed to forks/pull requests — this only runs on pushes to master.
+name: Fly Deploy
+
+on:
+  push:
+    branches: [master]
+    # Changes that don't affect the running server don't trigger a deploy.
+    paths-ignore:
+      - "cli.py"
+      - "cli_parts/**"
+      - "**/*.md"
+      - "assets/**"
+      - ".gitignore"
+  workflow_dispatch: {} # manual "Run workflow" button
+
+concurrency:
+  group: fly-deploy # never two deploys at once
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Test, then deploy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # A broken commit never reaches Fly: build + full test suite first.
+      - run: npm ci
+      - run: npm test
+
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      # --ha=false keeps it to exactly ONE machine (a second would send duplicate alerts).
+      - run: flyctl deploy --remote-only --ha=false
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}

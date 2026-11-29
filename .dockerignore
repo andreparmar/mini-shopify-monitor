@@ -1,0 +1,17 @@
+# Never ship secrets, local state, recordings or dev-only folders into the image.
+.env
+.env.*
+data
+node_modules
+dist
+.git
+.github
+.claude
+cli_parts
+cli.py
+__pycache__
+*.jsonl
+*.log
+test
+assets
+.DS_Store
