@@ -25,6 +25,15 @@ function validateAnf(anf: AnfConfig | undefined): void {
   if (anf.storeIntervalSeconds !== undefined && (!Number.isFinite(anf.storeIntervalSeconds) || anf.storeIntervalSeconds < 60)) {
     throw new Error("anf.storeIntervalSeconds must be >= 60");
   }
+  const checkRange = (r: unknown, name: string, minAllowed: number) => {
+    if (r === undefined) return;
+    if (!Array.isArray(r) || r.length !== 2 || !r.every((x) => Number.isFinite(x)) || r[0] >= r[1]) {
+      throw new Error(`anf.${name} must be [minSeconds, maxSeconds] with min < max`);
+    }
+    if (r[0] < minAllowed || r[1] > 1800) throw new Error(`anf.${name} must stay within ${minAllowed}-1800 seconds`);
+  };
+  checkRange(anf.intervalRangeSeconds, "intervalRangeSeconds", 20);
+  checkRange(anf.storeIntervalRangeSeconds, "storeIntervalRangeSeconds", 60);
   if (anf.cacheBust !== undefined && typeof anf.cacheBust !== "boolean") {
     throw new Error("anf.cacheBust must be a boolean");
   }

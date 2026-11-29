@@ -5,7 +5,7 @@
     "quantity": 1
   },
   "anf": {
-    "intervalSeconds": 45,
+    "intervalSeconds": 75,
     "watches": [
       {
         "name": "Home Alone Crew Sweatshirt",
@@ -41,7 +41,15 @@
     "discordUsername": "Abercrombie & Fitch",
     "discordAvatarUrl": "https://raw.githubusercontent.com/andreparmar/mini-shopify-monitor/master/assets/anf-avatar.jpg",
     "lastRadius": 75,
-    "storeIntervalSeconds": 120,
-    "cacheBust": true
+    "storeIntervalSeconds": 185,
+    "cacheBust": true,
+    "intervalRangeSeconds": [
+      47,
+      103
+    ],
+    "storeIntervalRangeSeconds": [
+      110,
+      260
+    ]
   }
 }

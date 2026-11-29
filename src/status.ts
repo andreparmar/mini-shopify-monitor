@@ -44,7 +44,10 @@ function main() {
 
   const anf = config.anf;
   if (anf && anf.watches.length > 0) {
-    console.log(`  Abercrombie & Fitch — online every ~${anf.intervalSeconds}s, in-store every ~${anf.storeIntervalSeconds ?? 120}s`);
+    const pace = (r: [number, number] | undefined, base: number) => (r ? `${r[0]}–${r[1]}s` : `~${base}s`);
+    console.log(
+      `  Abercrombie & Fitch — online every ${pace(anf.intervalRangeSeconds, anf.intervalSeconds)}, in-store every ${pace(anf.storeIntervalRangeSeconds, anf.storeIntervalSeconds ?? 120)}`
+    );
     for (const w of anf.watches) {
       const sizes = w.sizeLabels?.length
         ? w.sizeLabels.join(", ")

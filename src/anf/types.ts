@@ -88,6 +88,10 @@ export interface AnfWatch {
 export interface AnfConfig {
   intervalSeconds: number; // online / product page check, ~45s
   storeIntervalSeconds?: number; // in-store check, default ~120s
+  // Human-like pacing: each wait is drawn from [min, max] seconds (overrides the ±25%
+  // spread around intervalSeconds / storeIntervalSeconds when set).
+  intervalRangeSeconds?: [number, number];
+  storeIntervalRangeSeconds?: [number, number];
   watches: AnfWatch[];
   // Product pages can sit in A&F's CDN cache for up to an hour. When true, each check
   // requests a distinct but natural-looking URL (A&F's own gridProductPosition param)

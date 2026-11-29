@@ -499,15 +499,34 @@ def remove_anf_watch(config):
     save_config(config)
     print(f"  ✓ Removed {format_anf_watch(removed)}")
 
+def anf_pace_text(anf, key, default):
+    """'47–103s' style label for a check speed (range if set, else ±25% around the base)."""
+    rng = anf.get(ANF_RANGE_KEYS[key])
+    if rng:
+        return f"{rng[0]}–{rng[1]}s"
+    base = anf.get(key, default)
+    return f"~{base}s"
+
+ANF_RANGE_KEYS = {"intervalSeconds": "intervalRangeSeconds", "storeIntervalSeconds": "storeIntervalRangeSeconds"}
+
 def change_anf_interval(config, key, label, minimum, default):
+    """Asks for the fastest and slowest wait; each check picks a fresh random wait in between."""
     anf = anf_config(config)
-    val = questionary.text(f"{label} — seconds between checks (min {minimum}):", default=str(anf.get(key, default))).ask()
+    rng = anf.get(ANF_RANGE_KEYS[key]) or [round(anf.get(key, default) * 0.75), round(anf.get(key, default) * 1.25)]
+    print(f"  Each check waits a random time between your fastest and slowest, leaning short and never repeating a rhythm.")
+    lo = questionary.text(f"{label} — fastest wait in seconds (min {minimum}):", default=str(rng[0])).ask()
+    hi = questionary.text(f"{label} — slowest wait in seconds:", default=str(rng[1])).ask()
     try:
-        anf[key] = max(minimum, int(val))
-        save_config(config)
-        print(f"  ✓ {label} set to ~{anf[key]}s (randomized ±25% so it never looks robotic)")
+        lo, hi = max(minimum, int(lo)), int(hi)
+        if hi <= lo or hi > 1800:
+            raise ValueError
     except Exception:
-        print("  ✗ Invalid number — unchanged")
+        print(f"  ✗ Need two whole numbers with slowest > fastest (max 1800) — unchanged")
+        return
+    anf[ANF_RANGE_KEYS[key]] = [lo, hi]
+    anf[key] = round((lo + hi) / 2)
+    save_config(config)
+    print(f"  ✓ {label}: random {lo}–{hi}s between checks")
 
 def anf_menu(config):
     while True:
@@ -516,7 +535,7 @@ def anf_menu(config):
         config.clear()
         config.update(load_config())
         anf = anf_config(config)
-        print(f"\n  Abercrombie & Fitch — online every ~{anf['intervalSeconds']}s · in-store every ~{anf.get('storeIntervalSeconds', ANF_DEFAULT_STORE_INTERVAL)}s")
+        print(f"\n  Abercrombie & Fitch — online every {anf_pace_text(anf, 'intervalSeconds', ANF_DEFAULT_INTERVAL)} · in-store every {anf_pace_text(anf, 'storeIntervalSeconds', ANF_DEFAULT_STORE_INTERVAL)}")
         if anf["watches"]:
             for i, w in enumerate(anf["watches"]):
                 print(f"    {i + 1}. {format_anf_watch(w)}")

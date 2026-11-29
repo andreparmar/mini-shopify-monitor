@@ -4,6 +4,7 @@ import fs from "fs";
 import path from "path";
 import { isChallengePage, normalizeSize, parseCategoryMeta, parsePdp, parseSearchPage, skuMatches, withGridPosition } from "./parse";
 import { backoffMs, evaluateStores, evaluateWatch, readStoreLocation } from "./monitor";
+import { Pacer, paceRange } from "./monitor";
 import { buildAnfDiscordPayload, buildAnfPriceLine, buildAnfRestockMessage, discordWebhookFor } from "../notifier";
 import { parseStoreLocatorResponse } from "./stores";
 import { parseCollectionStockResponse } from "./stockapi";
@@ -441,4 +442,24 @@ test("page challenged on a fresh start: collection built from config + API SKUs 
   assert.equal(msg.attach, undefined);
   assert.doesNotMatch(msg.message, /#/);
   assert.equal(msg.click, watch.pdpUrl);
+});
+
+test("pacer: every wait stays inside the range, never near the previous one, and leans short", () => {
+  const p = new Pacer(47, 103);
+  const waits = Array.from({ length: 10_000 }, () => p.nextMs() / 1000);
+  assert.ok(waits.every((w) => w >= 47 && w <= 103), "all waits within 47-103s");
+  const gap = Math.max(3, (103 - 47) * 0.08);
+  for (let i = 1; i < waits.length; i++) assert.ok(Math.abs(waits[i] - waits[i - 1]) >= gap - 1e-9, `wait ${i} too close to the previous`);
+  const mid = (47 + 103) / 2;
+  const shortShare = waits.filter((w) => w < mid).length / waits.length;
+  assert.ok(shortShare > 0.6 && shortShare < 0.85, `leans short (${(shortShare * 100).toFixed(0)}% below midpoint)`);
+  const distinct = new Set(waits.map((w) => Math.round(w))).size;
+  assert.ok(distinct > 50, "uses the whole range, no fixed rhythm");
+});
+
+test("pacer: rejects nonsense ranges; config validates pace ranges", () => {
+  assert.throws(() => new Pacer(60, 60), /invalid pace range/);
+  assert.throws(() => new Pacer(0, 10), /invalid pace range/);
+  assert.deepEqual(paceRange(undefined, 120), [90, 150]);
+  assert.deepEqual(paceRange([110, 260], 120), [110, 260]);
 });

@@ -36,6 +36,37 @@ function jitter(ms: number, spread = 0.25): number {
   return Math.round(ms * (1 - spread + Math.random() * spread * 2));
 }
 
+// Human-like spacing between checks: each wait is drawn fresh from [min, max] seconds,
+// leaning toward the short end (most refreshes come quickly, the odd one waits longer),
+// and is never within ~8% of the previous wait — so no rhythm ever repeats.
+export class Pacer {
+  private last: number | null = null;
+
+  constructor(readonly minS: number, readonly maxS: number, private readonly rand: () => number = Math.random) {
+    if (!(minS > 0 && maxS > minS)) throw new Error(`invalid pace range ${minS}-${maxS}s`);
+  }
+
+  nextMs(): number {
+    const span = this.maxS - this.minS;
+    const gap = Math.max(3, span * 0.08); // minimum difference from the previous wait
+    let s = this.minS;
+    for (let i = 0; i < 8; i++) {
+      s = this.minS + Math.min(this.rand(), this.rand()) * span; // density falls off toward max
+      if (this.last === null || Math.abs(s - this.last) >= gap) break;
+    }
+    if (this.last !== null && Math.abs(s - this.last) < gap) {
+      s = this.last + gap <= this.maxS ? this.last + gap : this.last - gap; // force a different wait
+    }
+    s = Math.min(this.maxS, Math.max(this.minS, s));
+    this.last = s;
+    return Math.round(s * 1000);
+  }
+}
+
+export function paceRange(range: [number, number] | undefined, fallbackS: number): [number, number] {
+  return range ?? [Math.round(fallbackS * 0.75), Math.round(fallbackS * 1.25)];
+}
+
 // ── Online (product page) ────────────────────────────────────────────────────
 
 export interface WatchEvaluation {
@@ -352,9 +383,11 @@ export async function runAnf(config: AnfConfig): Promise<void> {
     );
   }
 
+  const onlineRange = paceRange(config.intervalRangeSeconds, config.intervalSeconds);
+  const storeRange = paceRange(config.storeIntervalRangeSeconds, storeIntervalS);
   console.log(
-    `[anf] Starting — ${config.watches.length} watch(es): online every ~${config.intervalSeconds}s` +
-      (storeWatches.length ? `, in-store every ~${storeIntervalS}s near ${storeLocation!.label}` : "") +
+    `[anf] Starting — ${config.watches.length} watch(es): online every ${onlineRange[0]}–${onlineRange[1]}s` +
+      (storeWatches.length ? `, in-store every ${storeRange[0]}–${storeRange[1]}s near ${storeLocation!.label}` : "") +
       (config.cacheBust ? ", cache-bust on" : "")
   );
   for (const w of config.watches) console.log(`[anf]   • ${describeWatch(w)}`);
@@ -556,21 +589,22 @@ export async function runAnf(config: AnfConfig): Promise<void> {
     saveState(STORE_STATE_NAME, storeState);
   };
 
-  const loop = (tick: () => Promise<void>, intervalS: number, label: string) => {
+  const loop = (tick: () => Promise<void>, range: [number, number], label: string) => {
+    const pacer = new Pacer(range[0], range[1]);
     const run = async () => {
       try {
         await tick();
       } catch (err) {
         console.error(`[anf][ERROR] ${label} tick crashed:`, err);
       }
-      setTimeout(run, jitter(intervalS * 1000));
+      setTimeout(run, pacer.nextMs());
     };
     return run;
   };
 
-  await loop(onlineTick, config.intervalSeconds, "online")();
+  await loop(onlineTick, onlineRange, "online")();
   if (storeWatches.length) {
     // Offset the first store check so the two loops don't fire in lockstep.
-    setTimeout(loop(storeTick, storeIntervalS, "in-store"), jitter(15_000, 0.5));
+    setTimeout(loop(storeTick, storeRange, "in-store"), jitter(15_000, 0.5));
   }
 }
