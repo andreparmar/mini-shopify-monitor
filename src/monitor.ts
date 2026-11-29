@@ -1,5 +1,5 @@
 import { loadState, saveState } from "./state";
-import { sendRestockAlert } from "./notifier";
+import { HTTP_TIMEOUT_MS, sendRestockAlert } from "./notifier";
 import { loadConfig } from "./config";
 import { runAnf } from "./anf/monitor";
 import { loadCheckoutDetailsFromEnv, resolveCartLinksConfig } from "./cartLinks";
@@ -69,6 +69,7 @@ async function fetchProducts(store: StoreConfig): Promise<ShopifyProduct[]> {
   const url = `${store.url}/products.json?limit=250`;
   const res = await fetch(url, {
     headers: { "User-Agent": "Mozilla/5.0 (compatible; restock-monitor/1.0)" },
+    signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
   });
 
   if (res.status === 429) {

@@ -1,6 +1,6 @@
 import { loadState, saveState } from "../state";
 import { discordWebhookFor, postDiscord, sendAnfHealthAlert, sendAnfRestockAlert, type AnfDiscordOptions } from "../notifier";
-import { buildSnapshotEmbed, dueSlot, stats, type CheckKind, type WatchStockLine } from "./stats";
+import { ago, buildSnapshotEmbed, dueSlot, stats, type CheckKind, type WatchStockLine } from "./stats";
 import { AnfBlockedError, AnfClient } from "./http";
 import { AnfParseError, parsePdp, watchCovers, withGridPosition, type HiddenColorwayLookup } from "./parse";
 import { fetchCollection } from "./stockapi";
@@ -343,6 +343,27 @@ async function startAccount(config: AnfConfig): Promise<{ account: AnfAccount | 
 
 // ── Snapshot reports ─────────────────────────────────────────────────────────
 
+// Twice-daily auto-cart session check (one read-only "am I signed in?" call — never a
+// sign-in). A signed-out session is otherwise only discovered at a restock, too late to
+// fix, so it also sends a health push telling you to re-sync from the Mac.
+export async function accountStatusLine(
+  account: Pick<AnfAccount, "isSignedIn" | "savedSessionAt" | "rejectedReason"> | null,
+  alert: (title: string, body: string) => Promise<void> = safeHealthAlert
+): Promise<string | undefined> {
+  if (!account) return undefined; // auto-cart off — no line
+  if (account.rejectedReason) return `🔴 Off — ${account.rejectedReason}`;
+  const saved = account.savedSessionAt ? ` (session from your Mac, saved ${ago(Date.now() - account.savedSessionAt)} ago)` : "";
+  try {
+    if (await account.isSignedIn()) return `🟢 Signed in${saved} — restocks go straight to your bag`;
+    console.error(`[anf][account] snapshot check: A&F says the session is signed out`);
+    await alert("A&F auto-cart is signed out", `Restock alerts still work, but items won't be added to your bag. Fix: ${RESYNC_HINT}.`);
+    return `🔴 Signed out${saved} — ${RESYNC_HINT}`;
+  } catch (err) {
+    console.error(`[anf][account] snapshot check failed: ${(err as Error).message.split("\n")[0]}`);
+    return `🟡 Couldn't check right now (${(err as Error).message.split("\n")[0].slice(0, 120)}) — will check again next snapshot`;
+  }
+}
+
 function stockLinesFor(
   w: AnfWatch,
   col: AnfCollection | undefined,
@@ -367,11 +388,12 @@ function startSnapshotReports(
   latest: Map<string, AnfCollection>,
   latestStores: Map<string, { at: number; stores: AnfStoreStock[] }>,
   onlineRange: [number, number],
-  storeRange: [number, number] | null
+  storeRange: [number, number] | null,
+  account: AnfAccount | null
 ): void {
   const cfg = config.report!;
   const sent = new Set<string>();
-  let pending: { key: string; since: number } | null = null;
+  let pending: { key: string; since: number; account?: string } | null = null;
   console.log(`[anf][report] snapshots at ${cfg.times.join(", ")} ${cfg.timezone} → Discord ${cfg.discord.join(", ")}`);
 
   const tick = async () => {
@@ -385,10 +407,14 @@ function startSnapshotReports(
       pending = null;
       return;
     }
+    // Once per snapshot (not per Discord retry): is the auto-cart session still signed in?
+    if (pending.account === undefined) pending.account = await accountStatusLine(account);
     const embed = buildSnapshotEmbed(
       stats.snapshot(),
       config.watches.map((w) => stockLinesFor(w, latest.get(w.pdpUrl), latestStores.get(watchKey(w))?.stores)),
-      { online: `${onlineRange[0]}–${onlineRange[1]}s`, store: storeRange ? `${storeRange[0]}–${storeRange[1]}s` : null }
+      { online: `${onlineRange[0]}–${onlineRange[1]}s`, store: storeRange ? `${storeRange[0]}–${storeRange[1]}s` : null },
+      Date.now(),
+      pending.account
     );
     const payload = {
       username: config.discordUsername || "Abercrombie & Fitch",
@@ -417,6 +443,53 @@ function startSnapshotReports(
     }
   };
   setInterval(() => void tick().catch((err) => console.error("[anf][report] crashed:", err)), 60_000);
+}
+
+// ── Self-healing + outside watchdog ──────────────────────────────────────────
+
+// A check loop that stops completing ticks (something awaited forever) would mean silent
+// misses. Every request has a timeout, so a tick never legitimately takes more than a
+// couple of minutes; if a loop goes quiet for WATCHDOG_STALL_MS (+ its longest wait),
+// tell you and exit — Fly's restart policy brings the monitor straight back.
+const WATCHDOG_STALL_MS = 8 * 60_000;
+
+export function stalledLoops(lastTickDone: Map<string, number>, maxWaitSec: Record<string, number>, startedAt: number, now = Date.now()): string[] {
+  return Object.entries(maxWaitSec)
+    .filter(([label]) => lastTickDone.has(label) || now - startedAt > WATCHDOG_STALL_MS * 2)
+    .filter(([label, waitSec]) => now - (lastTickDone.get(label) ?? startedAt) > WATCHDOG_STALL_MS + waitSec * 1000)
+    .map(([label]) => label);
+}
+
+function startWatchdog(lastTickDone: Map<string, number>, maxWaitSec: Record<string, number>): void {
+  const startedAt = Date.now();
+  const timer = setInterval(async () => {
+    const stuck = stalledLoops(lastTickDone, maxWaitSec, startedAt).filter((l) => l === "online" || lastTickDone.has(l));
+    if (!stuck.length) return;
+    clearInterval(timer);
+    console.error(`[anf][watchdog] ${stuck.join(" + ")} checks stopped completing — restarting the monitor`);
+    await Promise.race([
+      safeHealthAlert("A&F monitor restarted itself", `The ${stuck.join(" + ")} checks stopped completing, so the monitor restarted to recover. No action needed unless this repeats.`),
+      sleep(10_000),
+    ]);
+    process.exit(1);
+  }, 60_000);
+  timer.unref();
+}
+
+// Outside dead-man's switch (optional): set HEALTHCHECK_URL (e.g. a free healthchecks.io
+// check) and every successful online check pings it, at most every 5 min. If the pings
+// stop — the server is down, hung, or every check is failing — the service alerts you.
+// It's the one alarm that still works when this whole process is dead.
+let lastHeartbeat = 0;
+async function heartbeat(): Promise<void> {
+  const url = process.env.HEALTHCHECK_URL?.trim();
+  if (!url || Date.now() - lastHeartbeat < 5 * 60_000) return;
+  lastHeartbeat = Date.now();
+  try {
+    await fetch(url, { signal: AbortSignal.timeout(10_000) });
+  } catch (err) {
+    console.warn(`[anf][heartbeat] ping failed: ${(err as Error).message}`);
+  }
 }
 
 // ── Runner ───────────────────────────────────────────────────────────────────
@@ -541,6 +614,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         continue;
       }
       await onlineHealth.ok(url);
+      void heartbeat();
       stats.onlineSource(cacheNote.startsWith(" (api"));
       latest.set(url, collection);
 
@@ -662,6 +736,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
     saveState(STORE_STATE_NAME, storeState);
   };
 
+  const lastTickDone = new Map<string, number>();
   const loop = (tick: () => Promise<void>, range: [number, number], label: string) => {
     const pacer = new Pacer(range[0], range[1]);
     const run = async () => {
@@ -670,10 +745,12 @@ export async function runAnf(config: AnfConfig): Promise<void> {
       } catch (err) {
         console.error(`[anf][ERROR] ${label} tick crashed:`, err);
       }
+      lastTickDone.set(label, Date.now());
       setTimeout(run, pacer.nextMs());
     };
     return run;
   };
+  startWatchdog(lastTickDone, { online: onlineRange[1], "in-store": storeRange[1] });
 
   await loop(onlineTick, onlineRange, "online")();
   if (storeWatches.length) {
@@ -681,5 +758,5 @@ export async function runAnf(config: AnfConfig): Promise<void> {
     setTimeout(loop(storeTick, storeRange, "in-store"), jitter(15_000, 0.5));
   }
 
-  if (config.report) startSnapshotReports(config, latest, latestStores, onlineRange, storeWatches.length ? storeRange : null);
+  if (config.report) startSnapshotReports(config, latest, latestStores, onlineRange, storeWatches.length ? storeRange : null, acct.account);
 }

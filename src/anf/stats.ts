@@ -102,7 +102,8 @@ export function buildSnapshotEmbed(
   snap: ReturnType<typeof stats.snapshot>,
   watches: WatchStockLine[],
   pace: { online: string; store: string | null },
-  now = Date.now()
+  now = Date.now(),
+  accountLine?: string // auto-cart session status; omitted when auto-cart is off
 ): Record<string, unknown> {
   const w = snap.window;
   const blocked = w.blocked.online + w.blocked["in-store"];
@@ -130,6 +131,7 @@ export function buildSnapshotEmbed(
       inline: true,
     },
     { name: "Alerts sent", value: `${alertText}\n${w.health} health warning(s)`, inline: false },
+    ...(accountLine ? [{ name: "Auto-cart", value: accountLine.slice(0, 1000), inline: false }] : []),
     ...watches.map((ws) => ({ name: ws.name, value: ws.lines.join("\n").slice(0, 1000) || "no data yet", inline: false })),
     {
       name: "Last good check",

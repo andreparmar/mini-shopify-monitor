@@ -28,12 +28,15 @@ function sleep(ms: number): Promise<void> {
 // A failed restock alert can't be retried on the next poll — the variant's state
 // is already marked available by then — so this send gets its own short retry
 // window to ride out transient network blips reaching ntfy.sh.
+export const HTTP_TIMEOUT_MS = 15_000; // per attempt — ntfy / Discord / Shopify
+
 export async function postWithRetry(url: string, init: RequestInit): Promise<Response> {
   let lastErr: unknown;
 
   for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
     try {
-      const res = await fetch(url, init);
+      // A hung connection must never stall the monitor loop that is waiting on this alert.
+      const res = await fetch(url, { ...init, signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
       if (!res.ok) throw new Error(`ntfy returned ${res.status}: ${await res.text()}`);
       return res;
     } catch (err) {
@@ -427,7 +430,7 @@ export async function postDiscord(webhookUrl: string, payload: unknown): Promise
   let lastErr: unknown;
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
-      const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+      const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload), signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
       if (res.status === 429) {
         const body = (await res.json().catch(() => ({}))) as { retry_after?: number };
         await sleep(Math.min(30_000, Math.ceil((body.retry_after ?? 1) * 1000) + 250));

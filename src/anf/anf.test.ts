@@ -573,3 +573,53 @@ test("A&F app link has the same shape as the one the app's Share button makes", 
   // Unknown collection id or KIC → plain product URL (still a universal link into the app).
   assert.equal(anfAppLink({ collectionId: undefined, kicId: "KIC_1", name: "x", pdpUrl: "https://www.abercrombie.com/shop/us/p/x", imageUrl: "" }), "https://www.abercrombie.com/shop/us/p/x");
 });
+
+import { accountStatusLine } from "./monitor";
+import { stats as anfStats } from "./stats";
+
+test("snapshot auto-cart line: signed in / signed out / couldn't check / off — and it's a read-only check", async () => {
+  const base = { savedSessionAt: Date.now() - 3 * 3600_000, rejectedReason: null };
+  assert.match((await accountStatusLine({ ...base, isSignedIn: async () => true }, async () => assert.fail("no push when signed in")))!, /^🟢 Signed in \(session from your Mac, saved 3h/);
+  const pushes: string[] = [];
+  const push = async (title: string) => void pushes.push(title);
+  assert.match((await accountStatusLine({ ...base, isSignedIn: async () => false }, push))!, /^🔴 Signed out .*re-sync it from your Mac/);
+  assert.deepEqual(pushes, ["A&F auto-cart is signed out"], "signed out also pushes a health alert");
+  assert.match((await accountStatusLine({ ...base, isSignedIn: async () => { throw new Error("HTTP 503\n<html>"); } }, async () => assert.fail("no push on a failed check")))!, /^🟡 Couldn't check right now \(HTTP 503\)/);
+  assert.equal(await accountStatusLine(null), undefined);
+  const embed: any = buildSnapshotEmbed(anfStats.snapshot(), [], { online: "47–103s", store: null }, Date.now(), "🟢 Signed in");
+  assert.ok(embed.embeds[0].fields.some((f: any) => f.name === "Auto-cart" && f.value === "🟢 Signed in"));
+  const noLine: any = buildSnapshotEmbed(anfStats.snapshot(), [], { online: "47–103s", store: null });
+  assert.ok(!noLine.embeds[0].fields.some((f: any) => f.name === "Auto-cart"));
+});
+
+import { stalledLoops } from "./monitor";
+import { loadState, saveState } from "../state";
+import os from "os";
+
+test("watchdog: flags only a loop that stopped completing ticks", () => {
+  const start = 0, min = 60_000;
+  const waits = { online: 103, "in-store": 260 };
+  const done = new Map([["online", 20 * min], ["in-store", 20 * min]]);
+  assert.deepEqual(stalledLoops(done, waits, start, 25 * min), [], "recent ticks → fine");
+  assert.deepEqual(stalledLoops(done, waits, start, 20 * min + 10 * min), ["online"], "online quiet 10 min (> 8 min + 103 s)");
+  assert.deepEqual(stalledLoops(new Map(), waits, start, 5 * min), [], "just started — no verdict yet");
+  assert.deepEqual(stalledLoops(new Map(), waits, start, 30 * min), ["online", "in-store"], "never completed a tick in 30 min");
+});
+
+test("state: saved atomically; a corrupt file is set aside, never silently reused", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anf-state-"));
+  const cwd = process.cwd();
+  process.chdir(dir);
+  try {
+    saveState("t", { a: 1 });
+    assert.deepEqual(loadState("t"), { a: 1 });
+    assert.ok(!fs.existsSync(path.join(dir, "data", "state-t.json.tmp")), "no temp file left behind");
+    fs.writeFileSync(path.join(dir, "data", "state-t.json"), '{"a": 1, "b":');
+    assert.deepEqual(loadState("t"), {});
+    assert.ok(fs.readdirSync(path.join(dir, "data")).some((f) => f.startsWith("state-t.json.corrupt-")), "corrupt file kept aside");
+    assert.deepEqual(loadState("missing"), {});
+  } finally {
+    process.chdir(cwd);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
