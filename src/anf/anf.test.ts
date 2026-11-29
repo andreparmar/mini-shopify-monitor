@@ -632,3 +632,12 @@ test("state: saved atomically; a corrupt file is set aside, never silently reuse
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+import { replyProof } from "./monitor";
+
+test("every check logs what A&F actually returned (raw fields + collection total)", () => {
+  const col = parsePdp(fixture("anf-pdp-nyc-taxi.html"));
+  const mine = col.skus.filter((s) => s.shortSku === "669193115");
+  const line = replyProof(mine, col);
+  assert.match(line, /^A&F says 669193115 inventory=0 "\w+" · collection: \d+ sizes, [\d,]+ units$/);
+});

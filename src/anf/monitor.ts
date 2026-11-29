@@ -445,6 +445,15 @@ function startSnapshotReports(
   setInterval(() => void tick().catch((err) => console.error("[anf][report] crashed:", err)), 60_000);
 }
 
+// What A&F actually returned, on every check's log line: the raw fields for each watched
+// size, plus the whole collection's size count and total units. Other colorways sell all
+// day, so that total moving between checks is visible proof the data is live.
+export function replyProof(watched: AnfSku[], collection: AnfCollection): string {
+  const raw = watched.map((s) => `${s.shortSku} inventory=${s.inventory} "${s.inventoryStatus}"`).join(", ");
+  const units = collection.skus.reduce((a, s) => a + Math.max(0, s.inventory), 0);
+  return `A&F says ${raw} · collection: ${collection.skus.length} sizes, ${units.toLocaleString("en-US")} units`;
+}
+
 // ── Self-healing + outside watchdog ──────────────────────────────────────────
 
 // A check loop that stops completing ticks (something awaited forever) would mean silent
@@ -666,7 +675,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         }
 
         const summary = ev.matching.map((s) => `${s.label}: ${s.available ? (s.orderNote ?? s.inventory) : "sold out"}`).join(" · ");
-        console.log(`[anf][${ts}] online ${watch.name} — ${summary}${cacheNote}`);
+        console.log(`[anf][${ts}] online ${watch.name} — ${summary}${cacheNote} · ${replyProof(ev.matching, collection)}`);
       }
     }
     saveState(STATE_NAME, state);
