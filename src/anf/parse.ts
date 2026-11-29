@@ -232,6 +232,17 @@ export function parseSearchPage(html: string): AnfSearchProduct[] {
   return parseProductGrid(cache, gridProducts(rootQueryEntry(cache, "searchResults(")));
 }
 
+export function parseCategoryMeta(html: string): { products: AnfSearchProduct[]; totalPages: number; totalCount: number } {
+  if (isChallengePage(html)) throw new AnfParseError("got the bot-challenge page, not the category");
+  const cache = readApolloState(html, CATEGORY_STATE_KEY).CACHE;
+  const cat = rootQueryEntry(cache, "category(");
+  return {
+    products: parseProductGrid(cache, gridProducts(cat)),
+    totalPages: Number(cat?.pagination?.totalPages ?? 1),
+    totalCount: Number(cat?.productTotalCount ?? 0),
+  };
+}
+
 export function parseCategoryPage(html: string): AnfSearchProduct[] {
   if (isChallengePage(html)) throw new AnfParseError("got the bot-challenge page, not the category");
   const cache = readApolloState(html, CATEGORY_STATE_KEY).CACHE;

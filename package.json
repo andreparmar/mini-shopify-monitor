@@ -15,6 +15,7 @@
     "anf-stores": "ts-node --transpile-only src/anf/storecheck.ts",
     "anf-show": "ts-node --transpile-only src/anf/show.ts",
     "anf-discord-test": "ts-node --transpile-only src/anf/discordtest.ts",
+    "anf-hidden": "ts-node --transpile-only src/anf/hiddenscan.ts",
     "anf-account": "ts-node --transpile-only src/anf/accountcheck.ts"
   },
   "dependencies": {

@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "fs";
 import path from "path";
-import { isChallengePage, normalizeSize, parsePdp, parseSearchPage, skuMatches, withGridPosition } from "./parse";
+import { isChallengePage, normalizeSize, parseCategoryMeta, parsePdp, parseSearchPage, skuMatches, withGridPosition } from "./parse";
 import { backoffMs, evaluateStores, evaluateWatch, readStoreLocation } from "./monitor";
 import { buildAnfDiscordPayload, buildAnfPriceLine, buildAnfRestockMessage, discordWebhookFor } from "../notifier";
 import { parseStoreLocatorResponse } from "./stores";
@@ -409,4 +409,14 @@ test("cart lines: 'already in your bag' when it was there before (never added tw
   assert.equal(anfCartSucceeded({ outcomes: [{ shortSku: L.shortSku, status: "already", units: 1 }] }), true);
   assert.equal(anfCartSucceeded({ outcomes: [{ shortSku: L.shortSku, status: "failed", reason: "x" }] }), false);
   assert.equal(anfCartSucceeded(undefined), false);
+});
+
+test("category reader (hidden-colorway scanner): products, paging and family ids from a real men's page", () => {
+  const meta = parseCategoryMeta(fixture("anf-category-mens-tops.html"));
+  assert.equal(meta.products.length, 90);
+  assert.equal(meta.totalPages, 12);
+  assert.equal(meta.totalCount, 1019);
+  assert.equal(new Set(meta.products.map((p) => p.collectionId)).size, 44);
+  assert.ok(meta.products.every((p) => p.pdpUrl.startsWith("https://www.abercrombie.com/shop/us/p/") && p.collectionId));
+  assert.throws(() => parseCategoryMeta(fixture("anf-challenge.html")), /challenge/);
 });
