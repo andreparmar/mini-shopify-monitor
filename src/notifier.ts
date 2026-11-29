@@ -288,17 +288,21 @@ export function buildAnfRestockMessage(
   const itemNo = colorway.kicId.replace(/^KIC_/, "");
   if (itemNo) lines.push("", `#${itemNo}`);
 
-  const productAction = { action: "view" as const, label: "Open product", url: colorway.pdpUrl };
-  const bagAction = { action: "view" as const, label: "Bag", url: ANF_BAG_URL };
-  const checkoutAction = { action: "view" as const, label: "Checkout", url: ANF_CHECKOUT_URL };
+  // Tapping opens the product page — on iPhone that's a universal link into the A&F app
+  // (A&F's apple-app-site-association claims /shop/us/p/*). The bag/checkout pages are NOT
+  // claimed by the app, so those buttons always open the browser. The bag is per account,
+  // so an auto-carted item is in the app's bag too (bag icon, one tap from the product).
   const msg: Omit<NtfyJsonMessage, "topic"> = {
-    // When it's already in your bag, tapping the alert opens the bag (signed in on your phone).
     title: `${titlePrefix}${inBag ? "🛍️ IN YOUR BAG · " : ""}${event} · ${colorway.name}`,
     message: lines.join("\n"),
     priority: 5,
     tags: ["rotating_light", "shirt"],
-    click: inBag ? ANF_BAG_URL : colorway.pdpUrl,
-    actions: inBag ? [bagAction, checkoutAction, productAction] : [productAction, bagAction, checkoutAction],
+    click: colorway.pdpUrl,
+    actions: [
+      { action: "view", label: "Open in A&F app", url: colorway.pdpUrl },
+      { action: "view", label: "Bag (browser)", url: ANF_BAG_URL },
+      { action: "view", label: "Checkout (browser)", url: ANF_CHECKOUT_URL },
+    ],
   };
   if (colorway.imageUrl) {
     msg.attach = colorway.imageUrl;

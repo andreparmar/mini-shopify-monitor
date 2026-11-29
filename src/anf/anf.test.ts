@@ -128,7 +128,7 @@ test("restock message (Clean list): sizes, color, price, online, image, link + b
   assert.equal(msg.message, "L Regular · Black · $85\n\n🛒 Online — 42\n\n#122-6782-01837-906");
   assert.equal(msg.priority, 5);
   assert.equal(msg.click, colorway.pdpUrl);
-  assert.deepEqual(msg.actions?.map((a) => a.label), ["Open product", "Bag", "Checkout"]);
+  assert.deepEqual(msg.actions?.map((a) => a.label), ["Open in A&F app", "Bag (browser)", "Checkout (browser)"]);
   assert.equal(msg.attach, "https://img.abercrombie.com/is/image/anf/KIC_122-6782-01837-906_prod1.jpg?policy=product-large");
   assert.equal(msg.filename, "home-alone-crew-sweatshirt.jpg");
   assert.equal(buildAnfRestockMessage(colorway, [lReg], true).title, "IN STOCK · Home Alone Crew Sweatshirt");
@@ -378,7 +378,7 @@ test("autoCart: never throws, reports per-SKU outcomes, a missing account, or a 
   assert.match((await autoCart(slow, "", [L], "https://x", 20)).error!, /didn't answer/);
 });
 
-test("restock alert with auto-cart: bag line first, title says IN YOUR BAG, tap opens the bag", () => {
+test("restock alert with auto-cart: bag line first, title says IN YOUR BAG, tap opens the product in the A&F app", () => {
   const col = parsePdp(fixture("anf-pdp-nyc-taxi.html"));
   const colorway = col.colorways.find((c) => c.productId === HOME_ALONE)!;
   const skus = col.skus.filter((s) => s.productId === HOME_ALONE && s.length === "Regular" && (s.size === "L" || s.size === "XL"));
@@ -388,8 +388,11 @@ test("restock alert with auto-cart: bag line first, title says IN YOUR BAG, tap 
   ] };
   const msg = buildAnfRestockMessage(colorway, skus, "RESTOCK", "", undefined, cart);
   assert.match(msg.title, /^🛍️ IN YOUR BAG · RESTOCK · Home Alone/);
-  assert.equal(msg.click, ANF_BAG_URL);
-  assert.equal(msg.actions![0].label, "Bag");
+  // Tap = product page, a universal link the A&F app claims (/shop/us/p/*); bag is web-only.
+  assert.equal(msg.click, colorway.pdpUrl);
+  assert.match(new URL(msg.click!).pathname, /^\/shop\/us\/p\//);
+  assert.deepEqual(msg.actions!.map((a) => a.label), ["Open in A&F app", "Bag (browser)", "Checkout (browser)"]);
+  assert.equal(msg.actions![1].url, ANF_BAG_URL);
   const body = msg.message.split("\n");
   assert.equal(body[2], `🛍️ Added to your bag — ${skus[0].size} Regular`);
   assert.equal(body[3], `⚠️ Couldn't add ${skus[1].size} Regular — A&F refused the add: out of stock. Add it yourself.`);
