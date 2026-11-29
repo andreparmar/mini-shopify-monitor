@@ -71,6 +71,10 @@ export const BAG_QUERY = `query FetchMiniBag {
   bagItems {
     items {
       item {
+        headers {
+          badgeStatusMessage { key value }
+          headerMessage
+        }
         productContent {
           name
           size
@@ -160,6 +164,10 @@ export interface AnfBagLine {
   name: string;
   size: string;
   color: string;
+  // A&F accepts adding a sold-out SKU (verified 2026-11-29: Home Alone at 0 stock went in)
+  // and marks the line "Sold Out" (badge CAT_SOLDOUT / headerMessage "soldOut") — such a
+  // line can't be checked out, so it never counts as "in your bag".
+  soldOut: boolean;
 }
 
 export function parseBag(json: any): AnfBagLine[] {
@@ -167,15 +175,19 @@ export function parseBag(json: any): AnfBagLine[] {
   const items = r?.data?.bagItems?.items;
   if (!Array.isArray(items)) throw new Error(`bag reply had no item list${errorText(r?.errors) ? `: ${errorText(r.errors)}` : ""}`);
   return items
-    .map((x: any) => x?.item?.productContent)
-    .filter(Boolean)
-    .map((p: any) => ({
+    .filter((x: any) => x?.item?.productContent)
+    .map((x: any) => ({ p: x.item.productContent, h: x.item.headers ?? {} }))
+    .map(({ p, h }: any) => ({
       shortSku: String(p.shortSku ?? ""),
       orderItemId: String(p.orderItemId ?? ""),
       quantity: Number(p.quantity ?? 0),
       name: String(p.name ?? "").replace(/&quot;/g, '"').replace(/&amp;/g, "&"),
       size: String(p.size ?? ""),
       color: String(p.color ?? ""),
+      soldOut:
+        h.headerMessage === "soldOut" ||
+        h.badgeStatusMessage?.key === "CAT_SOLDOUT" ||
+        /sold\s*out/i.test(String(h.badgeStatusMessage?.value ?? "")),
     }));
 }
 
@@ -370,9 +382,14 @@ export class AnfAccount {
     const inBag = await this.bag();
     const out: AnfCartOutcome[] = [];
     for (const shortSku of shortSkus) {
-      const have = inBag.filter((l) => l.shortSku === shortSku).reduce((a, l) => a + l.quantity, 0);
+      const lines = inBag.filter((l) => l.shortSku === shortSku);
+      const have = lines.reduce((a, l) => a + l.quantity, 0);
       if (have > 0) {
-        out.push({ shortSku, status: "already", units: have });
+        out.push(
+          lines.every((l) => l.soldOut)
+            ? { shortSku, status: "failed", reason: "it's in your bag, but A&F still marks it Sold Out there" }
+            : { shortSku, status: "already", units: have }
+        );
         continue;
       }
       try {
@@ -386,6 +403,19 @@ export class AnfAccount {
         out.push({ shortSku, status: "added", units: parseAddToBag(json).unitsAdded });
       } catch (err) {
         out.push({ shortSku, status: "failed", reason: (err as Error).message });
+      }
+    }
+    // A&F says "added" even for a SKU that's sold out (the bag line then reads "Sold Out"),
+    // so confirm each add against the bag before calling it "in your bag".
+    if (out.some((o) => o.status === "added")) {
+      const after = await this.bag().catch(() => null);
+      for (let i = 0; i < out.length; i++) {
+        const o = out[i];
+        if (o.status !== "added" || !after) continue;
+        const lines = after.filter((l) => l.shortSku === o.shortSku);
+        if (lines.length > 0 && lines.every((l) => l.soldOut)) {
+          out[i] = { shortSku: o.shortSku, status: "failed", reason: "A&F put it in your bag but marks it Sold Out (it sold out again)" };
+        }
       }
     }
     return out;

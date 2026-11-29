@@ -340,7 +340,16 @@ test("bag: lines with sku, orderItemId, quantity; HTML entities in names decoded
   });
   assert.equal(lines.length, 2);
   assert.equal(lines[0].name, '5" 3-Pack Boxer Briefs');
-  assert.deepEqual(lines[1], { shortSku: "669193115", orderItemId: "2", quantity: 1, name: "Home Alone Crew Sweatshirt", size: "L", color: "Black" });
+  assert.deepEqual(lines[1], { shortSku: "669193115", orderItemId: "2", quantity: 1, name: "Home Alone Crew Sweatshirt", size: "L", color: "Black", soldOut: false });
+  // Real reply 2026-11-29: A&F accepted adding Home Alone at 0 stock and badged the line Sold Out.
+  const soldOut = parseBag({ data: { bagItems: { items: [
+    { item: { headers: { badgeStatusMessage: { key: "CAT_SOLDOUT", value: "Sold Out" }, headerMessage: "soldOut" },
+      productContent: { name: "Home Alone Crew Sweatshirt", size: "L", color: "Black", shortSku: "669193115", orderItemId: "2349814749", quantity: 1 } } },
+    { item: { headers: { badgeStatusMessage: { key: "In Stock", value: "In Stock" }, headerMessage: null },
+      productContent: { name: "Tee", size: "XL", color: "Black", shortSku: "665161706", orderItemId: "3", quantity: 1 } } },
+  ] } } });
+  assert.equal(soldOut[0].soldOut, true);
+  assert.equal(soldOut[1].soldOut, false);
   assert.deepEqual(parseBag({ data: { bagItems: { items: [] } } }), []);
   assert.throws(() => parseBag({ data: {} }));
 });
