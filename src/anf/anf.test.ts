@@ -641,3 +641,30 @@ test("every check logs what A&F actually returned (raw fields + collection total
   const line = replyProof(mine, col);
   assert.match(line, /^A&F says 669193115 inventory=0 "\w+" · collection: \d+ sizes, [\d,]+ units$/);
 });
+
+import { buildBatchQuery, parseBatchResponse } from "./stockapi";
+
+test("combined check: one request for many watches; a bad item only affects itself", () => {
+  const { query, variables } = buildBatchQuery([{ collectionId: "718691", productId: "63900086" }, { collectionId: "707730", productId: "63313991" }]);
+  assert.match(query, /^query CollectionSpecific\(\$c0: String!, \$p0: String!, \$c1: String!, \$p1: String!, \$faceout: String\)/);
+  assert.match(query, /c0: collection\(collectionId: \$c0, productId: \$p0/);
+  assert.match(query, /c1: collection\(collectionId: \$c1, productId: \$p1/);
+  assert.deepEqual(variables, { faceout: "model", c0: "718691", p0: "63900086", c1: "707730", p1: "63313991" });
+
+  const good = JSON.parse(fixture("anf-collection-api-nyc-taxi.json")).data.collection;
+  const items = [
+    { key: "home-alone", collectionId: "718691", productId: HOME_ALONE, hidden: hiddenFromWatches([homeAloneLargeRegular]) },
+    { key: "broken", collectionId: "1", productId: "2", hidden: hiddenFromWatches([]) },
+    { key: "errored", collectionId: "3", productId: "4", hidden: hiddenFromWatches([]) },
+  ];
+  const res = parseBatchResponse(
+    { data: { c0: good, c1: { collectionApiSuccess: false }, c2: null }, errors: [{ message: "boom", path: ["c2", "collection"] }] },
+    items
+  );
+  assert.ok(res.get("home-alone")!.col, "good item parsed");
+  assert.ok(res.get("home-alone")!.col!.skus.some((s) => s.shortSku === "669193115"));
+  assert.match(res.get("broken")!.err!.message, /collectionApiSuccess=false/);
+  assert.match(res.get("errored")!.err!.message, /boom/);
+  // No data at all → the whole combined check failed (each watch then checks on its own).
+  assert.throws(() => parseBatchResponse({ errors: [{ message: "nope" }] }, items), /no data: nope/);
+});

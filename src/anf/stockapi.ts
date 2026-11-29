@@ -16,8 +16,7 @@ const PRODUCT_BFF =
 // sizes (for labels), every SKU's stock + price, and the visible colorways' names, colors,
 // photos and item numbers. (Hidden colorways aren't in products[]; their details come
 // from the watch — the CLI saves them when you add it.)
-export const COLLECTION_STOCK_QUERY = `query CollectionSpecific($collectionId: String!, $productId: String!, $categoryId: String, $faceout: String) {
-  collection(collectionId: $collectionId, productId: $productId, faceout: $faceout, categoryId: $categoryId) {
+const COLLECTION_SELECTION = `{
     collectionApiSuccess
     collection {
       primarySizeGroupHeading
@@ -44,8 +43,67 @@ export const COLLECTION_STOCK_QUERY = `query CollectionSpecific($collectionId: S
         }
       }
     }
-  }
+  }`;
+
+export const COLLECTION_STOCK_QUERY = `query CollectionSpecific($collectionId: String!, $productId: String!, $categoryId: String, $faceout: String) {
+  collection(collectionId: $collectionId, productId: $productId, faceout: $faceout, categoryId: $categoryId) ${COLLECTION_SELECTION}
 }`;
+
+// Every watched collection in ONE request (GraphQL aliases c0, c1, …): one request per
+// check no matter how many watches, so adding watches never adds load on A&F (or risk
+// to the IP). Verified live 2026-11-29: two collections in one reply, ~300 ms. Capped per
+// request so a single query never gets unusually large.
+export const BATCH_MAX = 8;
+
+export function buildBatchQuery(items: Array<{ collectionId: string; productId: string }>): { query: string; variables: Record<string, string> } {
+  const variables: Record<string, string> = { faceout: "model" };
+  const decl: string[] = [];
+  const fields: string[] = [];
+  items.forEach((it, i) => {
+    decl.push(`$c${i}: String!, $p${i}: String!`);
+    variables[`c${i}`] = it.collectionId;
+    variables[`p${i}`] = it.productId;
+    fields.push(`  c${i}: collection(collectionId: $c${i}, productId: $p${i}, faceout: $faceout) ${COLLECTION_SELECTION}`);
+  });
+  return { query: `query CollectionSpecific(${decl.join(", ")}, $faceout: String) {\n${fields.join("\n")}\n}`, variables };
+}
+
+export interface BatchItem {
+  key: string;
+  collectionId: string;
+  productId: string;
+  hidden: HiddenColorwayLookup;
+}
+
+// One result per item: the collection, or that item's own error (the others still count).
+// Throws only when the whole request failed — a block, or no usable reply at all.
+export function parseBatchResponse(json: any, items: BatchItem[]): Map<string, { col?: AnfCollection; err?: Error }> {
+  if (!json?.data || typeof json.data !== "object") {
+    throw new AnfParseError(`combined stock reply had no data${json?.errors?.length ? `: ${json.errors[0]?.message}` : ""}`);
+  }
+  const out = new Map<string, { col?: AnfCollection; err?: Error }>();
+  items.forEach((it, i) => {
+    const alias = `c${i}`;
+    const errors = (json.errors ?? []).filter((e: any) => Array.isArray(e?.path) && e.path[0] === alias);
+    try {
+      out.set(it.key, { col: buildCollection(collectionFromResponse({ data: { collection: json.data[alias] }, errors }), it.collectionId, it.productId, it.hidden) });
+    } catch (err) {
+      out.set(it.key, { err: err as Error });
+    }
+  });
+  return out;
+}
+
+export async function fetchCollectionsBatch(client: AnfClient, items: BatchItem[], refererPdpUrl: string): Promise<Map<string, { col?: AnfCollection; err?: Error }>> {
+  const { query, variables } = buildBatchQuery(items);
+  const json = await client.postGraphql(
+    PRODUCT_BFF,
+    { operationName: "CollectionSpecific", variables, query },
+    refererPdpUrl,
+    { module: "pdp", view: "pdp", target: "product-mfe", mode: "page" }
+  );
+  return parseBatchResponse(json, items);
+}
 
 // Validates an API reply. Anything incomplete throws, so the caller never reads a bad
 // reply as "sold out" or "item gone".

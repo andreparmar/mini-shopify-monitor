@@ -73,10 +73,7 @@
     "lastRadius": 55,
     "storeIntervalSeconds": 185,
     "cacheBust": true,
-    "intervalRangeSeconds": [
-      47,
-      103
-    ],
+    "intervalRangeSeconds": [30, 60],
     "storeIntervalRangeSeconds": [
       110,
       260
