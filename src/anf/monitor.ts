@@ -10,7 +10,8 @@ import type { AnfCartOutcome, AnfCartResult, AnfCollection, AnfColorway, AnfConf
 
 const STATE_NAME = "anf";
 const STORE_STATE_NAME = "anf-stores";
-const FAILURES_BEFORE_HEALTH_ALERT = 3;
+const FAILURES_BEFORE_HEALTH_ALERT = 2; // tell you fast when a check type stops working
+const NON_BLOCK_RETRY_MS = 30_000; // retry spacing after a non-block failure (× failures in a row)
 const DEFAULT_STORE_INTERVAL_S = 120;
 const STORE_DATA_FRESH_MS = 10 * 60_000; // attach store stock to online alerts if this recent
 const META_REFRESH_MS = 30 * 60_000; // re-read the product page for names/photos this often
@@ -172,7 +173,10 @@ class Health {
     this.failures.set(key, n);
     const blocked = err instanceof AnfBlockedError;
     stats.checkFailed(this.what as CheckKind, blocked);
-    const wait = backoffMs(n, blocked ? (err as AnfBlockedError).retryAfterSec : null);
+    // A real block backs off (2→4→8→15 min) so a soft block never becomes an IP ban. A
+    // network blip / 5xx / odd reply isn't a block: retry soon (30s, 60s, …) so a passing
+    // error can't open a multi-minute hole where a restock could slip by.
+    const wait = blocked ? backoffMs(n, (err as AnfBlockedError).retryAfterSec) : Math.min(backoffMs(n, null), jitter(NON_BLOCK_RETRY_MS * n));
     this.pausedUntil.set(key, Date.now() + wait);
     console.error(
       `[anf][${this.what}] ${blocked ? "BLOCKED" : "FAILED"} (${n}x) ${key}: ${(err as Error).message} — pausing ${Math.round(wait / 1000)}s`
@@ -529,7 +533,15 @@ export async function runAnf(config: AnfConfig): Promise<void> {
               console.warn(`[anf][online] product page challenged (${fails}x) — reading stock from the API instead: ${url}`);
             }
             const t0 = Date.now();
-            const skus = await fetchCollectionStock(client, collectionId, meta?.col.pageProductId ?? watches[0].productId, url);
+            const readApi = () => fetchCollectionStock(client, collectionId, meta?.col.pageProductId ?? watches[0].productId, url);
+            // The API is the only source while the page is challenged, so a one-off error gets
+            // one quick retry before it counts as a failed check. A block is never retried.
+            const skus = await readApi().catch(async (apiErr) => {
+              if (apiErr instanceof AnfBlockedError) throw apiErr;
+              console.warn(`[anf][online] stock API hiccup (${(apiErr as Error).message}) — retrying once`);
+              await sleep(jitter(3000));
+              return readApi();
+            });
             collection = { ...(meta?.col ?? minimalCollection(watches, collectionId, skus)), skus };
             cacheNote = ` (api ${Date.now() - t0}ms — product page challenged)`;
           }
