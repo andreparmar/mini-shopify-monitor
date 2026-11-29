@@ -34,7 +34,7 @@
         "discord": [
           "HOME_ALONE"
         ],
-        "autoCart": false,
+        "autoCart": true,
         "collectionId": "718691"
       }
     ],
