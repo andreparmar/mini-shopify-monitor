@@ -130,7 +130,7 @@ test("restock message (Clean list): sizes, color, price, online, image, link + b
   assert.equal(msg.message, "L Regular · Black · $85\n\n🛒 Online — 42\n\n#122-6782-01837-906");
   assert.equal(msg.priority, 5);
   assert.equal(msg.click, colorway.pdpUrl);
-  assert.deepEqual(msg.actions?.map((a) => a.label), ["Open in A&F app", "Bag (browser)", "Checkout (browser)"]);
+  assert.deepEqual(msg.actions?.map((a) => a.label), ["A&F App", "View Product"]);
   assert.equal(msg.attach, "https://img.abercrombie.com/is/image/anf/KIC_122-6782-01837-906_prod1.jpg?policy=product-large");
   assert.equal(msg.filename, "home-alone-crew-sweatshirt.jpg");
   assert.equal(buildAnfRestockMessage(colorway, [lReg], true).title, "IN STOCK · Home Alone Crew Sweatshirt");
@@ -309,7 +309,7 @@ test("fast stock API: incomplete replies throw (so the monitor falls back to the
 
 import { parseAddToBag, parseBag, parseLoginResponse, parseUserState, readAccountCredentials, AnfLoginRejectedError, AnfCartError } from "./account";
 import { autoCart, type CartAccount } from "./monitor";
-import { anfCartSucceeded, buildAnfCartLines, ANF_BAG_URL } from "../notifier";
+import { anfCartSucceeded, buildAnfCartLines } from "../notifier";
 
 test("sign-in: success reads the account id; a rejection is a hard stop (never retried)", () => {
   const ok = [{ data: { login: { success: true, userId: "11111111111", isPasswordUpdateRequired: false, mfaRequiredForAssociates: false, errors: null } } }];
@@ -393,8 +393,9 @@ test("restock alert with auto-cart: bag line first, title says IN YOUR BAG, tap 
   // Tap = product page, a universal link the A&F app claims (/shop/us/p/*); bag is web-only.
   assert.equal(msg.click, colorway.pdpUrl);
   assert.match(new URL(msg.click!).pathname, /^\/shop\/us\/p\//);
-  assert.deepEqual(msg.actions!.map((a) => a.label), ["Open in A&F app", "Bag (browser)", "Checkout (browser)"]);
-  assert.equal(msg.actions![1].url, ANF_BAG_URL);
+  assert.deepEqual(msg.actions!.map((a) => a.label), ["A&F App", "View Product"]);
+  assert.equal(msg.actions![0].url, colorway.pdpUrl); // https → opens in the A&F app
+  assert.equal(msg.actions![1].url, colorway.pdpUrl.replace(/^https:/, "http:")); // http → browser
   const body = msg.message.split("\n");
   assert.equal(body[2], `🛍️ Added to your bag — ${skus[0].size} Regular`);
   assert.equal(body[3], `⚠️ Couldn't add ${skus[1].size} Regular — A&F refused the add: out of stock. Add it yourself.`);

@@ -305,10 +305,12 @@ export function buildAnfRestockMessage(
     priority: 5,
     tags: ["rotating_light", "shirt"],
     click: colorway.pdpUrl,
+    // "A&F App" uses the https product link (iPhone opens it in the A&F app). "View Product"
+    // uses the http form: universal links never fire on http, so iOS opens the browser, and
+    // A&F 301-redirects it to the https page inside the browser (verified 2026-11-29).
     actions: [
-      { action: "view", label: "Open in A&F app", url: colorway.pdpUrl },
-      { action: "view", label: "Bag (browser)", url: ANF_BAG_URL },
-      { action: "view", label: "Checkout (browser)", url: ANF_CHECKOUT_URL },
+      { action: "view", label: "A&F App", url: colorway.pdpUrl },
+      { action: "view", label: "View Product", url: colorway.pdpUrl.replace(/^https:/, "http:") },
     ],
   };
   if (colorway.imageUrl) {
