@@ -12,19 +12,17 @@
         "pdpUrl": "https://www.abercrombie.com/shop/us/p/nyc-taxi-crew-sweatshirt-63899391?seq=02",
         "productId": "63900086",
         "sizes": [
-          "L",
-          "XL"
+          "L"
         ],
         "lengths": [
           "Regular"
         ],
+        "collectionId": "718691",
         "shortSkus": [
-          "669193115",
-          "672344033"
+          "669193115"
         ],
         "sizeLabels": [
-          "L Regular",
-          "XL Regular"
+          "L Regular"
         ],
         "stores": {
           "radiusMiles": 55,
@@ -42,8 +40,7 @@
         "discord": [
           "HOME_ALONE"
         ],
-        "autoCart": true,
-        "collectionId": "718691"
+        "autoCart": true
       }
     ],
     "discordUsername": "Abercrombie & Fitch",
