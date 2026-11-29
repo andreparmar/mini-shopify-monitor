@@ -2,6 +2,7 @@ import { buildPlainCartUrl, buildPrefilledCartUrl } from "./cartLinks";
 import type { CartLinksConfig, CheckoutDetails, VariantState } from "./types";
 import type { AnfCartResult, AnfColorway, AnfSku } from "./anf/types";
 import type { AnfStoreStock } from "./anf/stores";
+import { stats } from "./anf/stats";
 
 const NTFY_TOPIC = process.env.NTFY_TOPIC!;
 const NTFY_BASE = "https://ntfy.sh";
@@ -456,6 +457,7 @@ export async function sendAnfRestockAlert(
 ): Promise<void> {
   const msg = buildAnfRestockMessage(colorway, skus, isFirstSighting, titlePrefix, stores, cart);
   await publishJson(msg); // primary channel — throws so the monitor retries on the next check
+  stats.alert(typeof isFirstSighting === "boolean" ? (isFirstSighting ? "IN STOCK" : "RESTOCK") : isFirstSighting);
   console.log(`[anf][SENT] ${msg.title} — ${skus.map(anfSizeName).join(", ")}`);
   if (discord?.labels.length) {
     const kind: AnfAlertKind = typeof isFirstSighting === "boolean" ? (isFirstSighting ? "IN STOCK" : "RESTOCK") : isFirstSighting;

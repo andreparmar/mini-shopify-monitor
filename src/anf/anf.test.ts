@@ -5,6 +5,7 @@ import path from "path";
 import { isChallengePage, normalizeSize, parseCategoryMeta, parsePdp, parseSearchPage, skuMatches, withGridPosition } from "./parse";
 import { backoffMs, evaluateStores, evaluateWatch, readStoreLocation } from "./monitor";
 import { Pacer, paceRange } from "./monitor";
+import { buildSnapshotEmbed, dueSlot, zonedClock } from "./stats";
 import { buildAnfDiscordPayload, buildAnfPriceLine, buildAnfRestockMessage, discordWebhookFor } from "../notifier";
 import { parseStoreLocatorResponse } from "./stores";
 import { parseCollectionStockResponse } from "./stockapi";
@@ -462,4 +463,36 @@ test("pacer: rejects nonsense ranges; config validates pace ranges", () => {
   assert.throws(() => new Pacer(0, 10), /invalid pace range/);
   assert.deepEqual(paceRange(undefined, 120), [90, 150]);
   assert.deepEqual(paceRange([110, 260], 120), [110, 260]);
+});
+
+test("snapshot schedule: Eastern times fire at the right UTC instant in winter and summer, once per slot", () => {
+  const cfg = { times: ["09:00", "21:00"], timezone: "America/New_York", discord: ["HOME_ALONE"] };
+  assert.deepEqual(zonedClock(new Date("2026-11-29T14:00:30Z"), cfg.timezone), { day: "2026-11-29", hhmm: "09:00" }); // EST = UTC-5
+  assert.deepEqual(zonedClock(new Date("2026-07-01T13:00:10Z"), cfg.timezone), { day: "2026-07-01", hhmm: "09:00" }); // EDT = UTC-4
+  const sent = new Set<string>();
+  assert.equal(dueSlot(new Date("2026-11-29T13:59:00Z"), cfg, sent), null);
+  const key = dueSlot(new Date("2026-11-30T02:00:05Z"), cfg, sent); // 21:00 EST on the 29th
+  assert.equal(key, "2026-11-29 21:00");
+  sent.add(key!);
+  assert.equal(dueSlot(new Date("2026-11-30T02:00:45Z"), cfg, sent), null, "same slot never sends twice");
+});
+
+test("snapshot embed: green when clean, yellow with blocks, red when online checks stopped succeeding", () => {
+  const now = Date.now();
+  const base = { startedAt: now - 3_600_000, lastOk: { online: now - 30_000, "in-store": now - 60_000 } };
+  const win = (blocked = 0) => ({
+    since: now - 43_200_000, ok: { online: 640, "in-store": 230 }, blocked: { online: blocked, "in-store": 0 },
+    failed: { online: 0, "in-store": 0 }, viaApi: 628, viaPage: 12, alerts: { RESTOCK: 1 }, health: 0,
+  });
+  const watches = [{ name: "Home Alone Crew Sweatshirt", lines: ["L Regular — online sold out · stores 0"] }];
+  const pace = { online: "47–103s", store: "110–260s" };
+  const green = buildSnapshotEmbed({ ...base, window: win() }, watches, pace, now) as any;
+  assert.match(green.embeds[0].description, /Healthy/);
+  assert.match(green.embeds[0].fields[0].value, /640 ok \(628 fast API · 12 page\)/);
+  assert.match(green.embeds[0].fields[2].value, /1 restock/);
+  assert.equal(green.embeds[0].fields[3].name, "Home Alone Crew Sweatshirt");
+  const yellow = buildSnapshotEmbed({ ...base, window: win(3) }, watches, pace, now) as any;
+  assert.match(yellow.embeds[0].description, /3 blocked/);
+  const red = buildSnapshotEmbed({ ...base, lastOk: { online: now - 3_600_000, "in-store": null }, window: win() }, watches, pace, now) as any;
+  assert.match(red.embeds[0].description, /aren't succeeding/);
 });

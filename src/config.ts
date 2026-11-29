@@ -32,6 +32,20 @@ function validateAnf(anf: AnfConfig | undefined): void {
     }
     if (r[0] < minAllowed || r[1] > 1800) throw new Error(`anf.${name} must stay within ${minAllowed}-1800 seconds`);
   };
+  if (anf.report) {
+    const r = anf.report;
+    if (!Array.isArray(r.times) || r.times.length === 0 || r.times.some((t) => !/^([01]\d|2[0-3]):[0-5]\d$/.test(t))) {
+      throw new Error('anf.report.times must be a list of "HH:MM" (24h) times, e.g. ["09:00", "21:00"]');
+    }
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: r.timezone });
+    } catch {
+      throw new Error(`anf.report.timezone "${r.timezone}" isn't a valid timezone (e.g. America/New_York)`);
+    }
+    if (!Array.isArray(r.discord) || r.discord.length === 0 || r.discord.some((d) => !/^[A-Z0-9_]+$/.test(d))) {
+      throw new Error('anf.report.discord must be a list of webhook labels, e.g. ["HOME_ALONE"]');
+    }
+  }
   checkRange(anf.intervalRangeSeconds, "intervalRangeSeconds", 20);
   checkRange(anf.storeIntervalRangeSeconds, "storeIntervalRangeSeconds", 60);
   if (anf.cacheBust !== undefined && typeof anf.cacheBust !== "boolean") {

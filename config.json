@@ -50,6 +50,16 @@
     "storeIntervalRangeSeconds": [
       110,
       260
-    ]
+    ],
+    "report": {
+      "times": [
+        "09:00",
+        "21:00"
+      ],
+      "timezone": "America/New_York",
+      "discord": [
+        "HOME_ALONE"
+      ]
+    }
   }
 }

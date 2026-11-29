@@ -97,6 +97,8 @@ export interface AnfConfig {
   // requests a distinct but natural-looking URL (A&F's own gridProductPosition param)
   // so it is less likely to be answered from a stale cached copy.
   cacheBust?: boolean;
+  // Daily/periodic Discord snapshot of monitor health + stock.
+  report?: { times: string[]; timezone: string; discord: string[] };
   discordUsername?: string; // bot name shown in Discord (default "Abercrombie & Fitch")
   discordAvatarUrl?: string; // bot avatar — use a PERMANENT image link
 }

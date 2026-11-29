@@ -16,7 +16,8 @@
     "anf-show": "ts-node --transpile-only src/anf/show.ts",
     "anf-discord-test": "ts-node --transpile-only src/anf/discordtest.ts",
     "anf-hidden": "ts-node --transpile-only src/anf/hiddenscan.ts",
-    "anf-account": "ts-node --transpile-only src/anf/accountcheck.ts"
+    "anf-account": "ts-node --transpile-only src/anf/accountcheck.ts",
+    "anf-report-test": "ts-node --transpile-only src/anf/reporttest.ts"
   },
   "dependencies": {
     "impit": "^0.14.9",
