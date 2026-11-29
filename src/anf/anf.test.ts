@@ -503,3 +503,19 @@ test("A&F alerts use NTFY_TOPIC_ANF when set, otherwise fall back to NTFY_TOPIC"
   assert.equal(anfTopic({ NTFY_TOPIC: "main" }), "main");
   assert.equal(anfTopic({ NTFY_TOPIC: "main", NTFY_TOPIC_ANF: "  " }), "main");
 });
+
+test("page-challenged fallback still gives alerts the photo, color and item # saved on the watch", () => {
+  const col = parsePdp(fixture("anf-pdp-nyc-taxi.html"));
+  const watch: AnfWatch = {
+    ...homeAloneLargeRegular, color: "Black", kicId: "KIC_122-6782-01837-906",
+    imageUrl: "https://img.abercrombie.com/is/image/anf/KIC_122-6782-01837-906_prod1.jpg?policy=product-large",
+  };
+  const mini = minimalCollection([watch], "718691", col.skus.filter((s) => s.productId === HOME_ALONE));
+  const cw = mini.colorways[0];
+  assert.equal(cw.name, "Home Alone Crew Sweatshirt");
+  assert.equal(cw.imageUrl, watch.imageUrl);
+  const msg = buildAnfRestockMessage(cw, [{ ...mini.skus[0], inventory: 3, available: true }], "RESTOCK");
+  assert.equal(msg.attach, watch.imageUrl);
+  assert.match(msg.message, /#122-6782-01837-906/);
+  assert.match(msg.message, /Black/);
+});

@@ -77,6 +77,12 @@ export interface AnfWatch {
   sizes: string[]; // [] = any size     (used when shortSkus is absent / "All sizes")
   lengths: string[]; // [] = any length
   stores?: AnfStoreWatch; // also watch in-store stock near ANF_STORE_LOCATION
+  // Saved from the product page when the watch is added, so alerts keep their photo,
+  // color and item # even when the page itself is bot-challenged (stock then comes
+  // from the backend API, which carries no names or images).
+  color?: string;
+  kicId?: string;
+  imageUrl?: string;
   // Discord webhook labels to ALSO send this watch's alerts to. Each label resolves to the
   // env var DISCORD_WEBHOOK_<LABEL> (webhook URLs are secrets — never in config.json).
   discord?: string[];

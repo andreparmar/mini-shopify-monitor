@@ -6,7 +6,8 @@ import urllib.request
 from collections import Counter
 
 from cli_parts.common import (
-    CONFIG_PATH, ENV_PATH, REPO_ROOT, load_config, questionary, read_env_file, save_config, write_env_file,
+    CONFIG_PATH, ENV_PATH, REPO_ROOT, load_config, questionary, read_env_file, save_config, sync_env_to_server,
+    unset_server_secrets, write_env_file,
 )
 
 
@@ -467,7 +468,7 @@ def edit_global_cart_links(config):
         print(f"  ✓ Global cart links set to: {format_cart_links(result)}")
 
 
-# ── Shipping info (local .env, synced to Railway variables — never committed) ──
+# ── Shipping info (local .env, synced to Fly secrets — never committed) ──
 
 CHECKOUT_FIELDS = [
     ("CHECKOUT_EMAIL", "Email"),
@@ -502,60 +503,16 @@ def edit_shipping_info():
 
     write_env_file(updates)
 
-    sync = questionary.confirm("Sync these values to Railway now?", default=True).ask()
-    if sync:
-        sync_shipping_to_railway(updates)
+    sync_shipping_to_server(updates)
 
-def sync_shipping_to_railway(values=None):
+def sync_shipping_to_server(values=None):
+    """Saves the shipping fields as Fly secrets; blank fields are removed from Fly."""
     if values is None:
         values = read_env_file()
-
-    # Railway's CLI rejects `KEY=` with an empty value in `variable set`, so blank
-    # fields have to go through `variable delete` instead to actually clear them.
-    non_empty = [(key, values.get(key, "").strip()) for key, _ in CHECKOUT_FIELDS if values.get(key, "").strip()]
+    non_empty = {key: values.get(key, "").strip() for key, _ in CHECKOUT_FIELDS if values.get(key, "").strip()}
     empty_keys = [key for key, _ in CHECKOUT_FIELDS if not values.get(key, "").strip()]
-
     if non_empty:
-        pairs = [f"{key}={val}" for key, val in non_empty]
-        print("  Syncing to Railway (skipping auto-deploy)...")
-        result = subprocess.run(
-            ["railway", "variable", "set", *pairs, "--skip-deploys"],
-            capture_output=True, text=True, cwd=REPO_ROOT,
-        )
-        if result.returncode != 0:
-            print(f"  ✗ Sync failed:\n{result.stderr.strip()}")
-            return
-        print(f"  ✓ Railway variables updated ({len(non_empty)} field(s))")
-
-    if empty_keys:
-        existing = subprocess.run(
-            ["railway", "variable", "list", "--kv"],
-            capture_output=True, text=True, cwd=REPO_ROOT,
-        )
-        existing_keys = set()
-        if existing.returncode == 0:
-            for line in existing.stdout.splitlines():
-                if "=" in line:
-                    existing_keys.add(line.split("=", 1)[0])
-
-        cleared = 0
-        for key in empty_keys:
-            if key in existing_keys:
-                subprocess.run(
-                    ["railway", "variable", "delete", key],
-                    capture_output=True, text=True, cwd=REPO_ROOT,
-                )
-                cleared += 1
-        if cleared:
-            print(f"  ✓ Cleared {cleared} blank field(s) on Railway")
-
-    redeploy = questionary.confirm("Redeploy now to apply?", default=True).ask()
-    if redeploy:
-        rd = subprocess.run(
-            ["railway", "redeploy", "--yes"],
-            capture_output=True, text=True, cwd=REPO_ROOT,
-        )
-        if rd.returncode == 0:
-            print("  ✓ Redeploy triggered")
-        else:
-            print(f"  ✗ Redeploy failed:\n{rd.stderr.strip()}")
+        sync_env_to_server(non_empty, f"{len(non_empty)} shipping field(s)")
+    cleared = unset_server_secrets(empty_keys)
+    if cleared:
+        print(f"  ✓ Cleared {cleared} blank field(s) on Fly")
