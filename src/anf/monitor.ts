@@ -2,8 +2,8 @@ import { loadState, saveState } from "../state";
 import { discordWebhookFor, postDiscord, sendAnfHealthAlert, sendAnfRestockAlert, type AnfDiscordOptions } from "../notifier";
 import { buildSnapshotEmbed, dueSlot, stats, type CheckKind, type WatchStockLine } from "./stats";
 import { AnfBlockedError, AnfClient } from "./http";
-import { AnfParseError, parsePdp, watchCovers, withGridPosition } from "./parse";
-import { fetchCollectionStock } from "./stockapi";
+import { AnfParseError, parsePdp, watchCovers, withGridPosition, type HiddenColorwayLookup } from "./parse";
+import { fetchCollection } from "./stockapi";
 import { searchStoreStock, type AnfStoreStock } from "./stores";
 import { AnfAccount, AnfLoginRejectedError, readAccountCredentials } from "./account";
 import type { AnfCartOutcome, AnfCartResult, AnfCollection, AnfColorway, AnfConfig, AnfSku, AnfStateMap, AnfWatch } from "./types";
@@ -14,7 +14,6 @@ const FAILURES_BEFORE_HEALTH_ALERT = 2; // tell you fast when a check type stops
 const NON_BLOCK_RETRY_MS = 30_000; // retry spacing after a non-block failure (× failures in a row)
 const DEFAULT_STORE_INTERVAL_S = 120;
 const STORE_DATA_FRESH_MS = 10 * 60_000; // attach store stock to online alerts if this recent
-const META_REFRESH_MS = 30 * 60_000; // re-read the product page for names/photos this often
 const AUTO_CART_TIMEOUT_MS = 25_000; // never hold a restock alert longer than this
 
 // After a block/error, stop hitting that endpoint for a while instead of polling straight
@@ -237,31 +236,14 @@ class ApiHealth {
 
 // ── Page-blocked fallback ────────────────────────────────────────────────────
 
-// When the product page is challenged and we have never read it (fresh restart), build
-// the collection from config + the API's SKUs. Alerts then lack the photo/color/item #,
-// but a plain alert (and auto-cart) beats a missed restock.
-export function minimalCollection(watches: AnfWatch[], collectionId: string, skus: AnfSku[]): AnfCollection {
-  const uniq = <T,>(xs: T[]) => [...new Set(xs)];
-  return {
-    collectionId,
-    pageProductId: watches[0].productId,
-    sizeHeading: "Size",
-    lengthHeading: skus.some((s) => s.length) ? "Length" : null,
-    sizes: uniq(skus.map((s) => s.size)),
-    lengths: uniq(skus.map((s) => s.length).filter((l): l is string => !!l)),
-    colorways: watches.map((w) => ({
-      productId: w.productId,
-      name: w.name,
-      color: w.color ?? "",
-      kicId: w.kicId ?? "",
-      storeItemNumber: null,
-      webItemNumber: null,
-      pdpUrl: w.pdpUrl,
-      imageUrl: w.imageUrl ?? "",
-      gender: null,
-      hidden: false,
-    })),
-    skus,
+// Details for hidden colorways (not in the API's products[]): what the CLI saved on the
+// watch when you added it, else what an earlier product-page read found.
+export function hiddenFromWatches(watches: AnfWatch[], pageCol?: AnfCollection): HiddenColorwayLookup {
+  return (productId) => {
+    const w = watches.find((x) => x.productId === productId);
+    if (w) return { name: w.name, color: w.color ?? "", kicId: w.kicId ?? "", pdpUrl: w.pdpUrl, imageUrl: w.imageUrl ?? "" };
+    const c = pageCol?.colorways.find((x) => x.productId === productId);
+    return c ? { name: c.name, color: c.color, kicId: c.kicId, pdpUrl: c.pdpUrl, imageUrl: c.imageUrl, gender: c.gender } : undefined;
   };
 }
 
@@ -483,67 +465,64 @@ export async function runAnf(config: AnfConfig): Promise<void> {
       let collection: AnfCollection;
       let cacheNote = "";
       try {
-        const meta = pageMeta.get(url);
-        const metaFresh = !!meta && Date.now() - meta.at < META_REFRESH_MS;
-        let apiSkus: AnfSku[] | null = null;
+        const meta = pageMeta.get(url); // set only if the product page was ever read
+        const collectionId = watches.find((w) => w.collectionId)?.collectionId ?? meta?.col.collectionId;
 
-        // Fast path: stock straight from A&F's backend (fresh, ~7 KB).
-        if (metaFresh) {
-          try {
-            const t0 = Date.now();
-            const skus = await fetchCollectionStock(client, meta!.col.collectionId, meta!.col.pageProductId, url);
-            const known = new Set(meta!.col.colorways.map((c) => c.productId));
-            if (skus.some((s) => !known.has(s.productId))) {
-              throw new AnfParseError("new colorway appeared — refreshing names/photos from the page");
-            }
-            if (!watches.every((w) => skus.some((s) => s.productId === w.productId))) {
-              throw new AnfParseError("a watched colorway is missing from the API reply — double-checking on the page");
-            }
-            apiSkus = skus;
-            cacheNote = ` (api ${Date.now() - t0}ms)`;
-            await apiHealth.ok(url);
-          } catch (err) {
-            if (err instanceof AnfBlockedError) throw err; // a block is handled by the normal backoff below
-            await apiHealth.note(url, err);
-          }
-        }
-
-        if (apiSkus) {
-          collection = { ...meta!.col, skus: apiSkus };
-        } else {
+        // The product page: only needed to learn a collection id the watch doesn't have
+        // saved, or as the fallback if the API reply is unusable. Challenged → wait before
+        // trying it again (5 → 10 → 20 → 30 min) instead of hitting it every check.
+        const readPage = async (why: string): Promise<AnfCollection> => {
           const retry = pageRetry.get(url);
-          const collectionId = meta?.col.collectionId ?? watches.find((w) => w.collectionId)?.collectionId;
+          if (retry && Date.now() < retry.at) throw new AnfBlockedError("product page still challenged (waiting before retrying it)", 403);
           try {
-            if (retry && Date.now() < retry.at) throw new AnfBlockedError("product page still challenged (waiting before retrying it)", 403);
-            // Product page: names, photos, hidden colorways — and the fallback for stock.
             const page = await client.getPage(config.cacheBust ? withGridPosition(url) : url);
-            collection = parsePdp(page.html);
-            pageMeta.set(url, { col: collection, at: Date.now() });
+            const col = parsePdp(page.html);
+            pageMeta.set(url, { col, at: Date.now() });
             if (retry) console.log(`[anf][online] product page readable again: ${url}`);
             pageRetry.delete(url);
-            cacheNote = ` (page${metaFresh ? " fallback" : ""}, ${page.ageSec !== null ? `age ${page.ageSec}s, ` : ""}${page.xCache ?? "?"})`;
+            cacheNote = ` (page${why ? ` — ${why}` : ""}, ${page.ageSec !== null ? `age ${page.ageSec}s, ` : ""}${page.xCache ?? "?"})`;
+            return col;
           } catch (pageErr) {
-            // Page challenged/failed: read stock from the backend API instead (it isn't
-            // served the challenge). Needs the collection id — from an earlier page read,
-            // or saved on the watch. If the API fails too, that's a real outage.
-            if (!(pageErr instanceof AnfBlockedError) || !collectionId) throw pageErr;
-            if (!(retry && Date.now() < retry.at)) {
+            if (pageErr instanceof AnfBlockedError) {
               const fails = (retry?.fails ?? 0) + 1;
               pageRetry.set(url, { at: Date.now() + Math.min(PAGE_RETRY_MAX_MS, PAGE_RETRY_BASE_MS * 2 ** (fails - 1)), fails });
-              console.warn(`[anf][online] product page challenged (${fails}x) — reading stock from the API instead: ${url}`);
+              console.warn(`[anf][online] product page challenged (${fails}x): ${url}`);
             }
+            throw pageErr;
+          }
+        };
+
+        if (!collectionId) {
+          // Old watch without a saved collection id: one page read teaches it, then the API takes over.
+          collection = await readPage("learning the collection id");
+        } else {
+          try {
+            // Stock, sizes, prices, names and photos — all from A&F's backend API (~7 KB,
+            // live, never CDN-cached). Hidden colorways' details come from the watch.
+            const hidden = hiddenFromWatches(watches, meta?.col);
+            const readApi = () => fetchCollection(client, collectionId, watches[0].productId, url, hidden);
             const t0 = Date.now();
-            const readApi = () => fetchCollectionStock(client, collectionId, meta?.col.pageProductId ?? watches[0].productId, url);
-            // The API is the only source while the page is challenged, so a one-off error gets
-            // one quick retry before it counts as a failed check. A block is never retried.
-            const skus = await readApi().catch(async (apiErr) => {
+            // A one-off error gets one quick retry before it counts. A block is never retried.
+            collection = await readApi().catch(async (apiErr) => {
               if (apiErr instanceof AnfBlockedError) throw apiErr;
               console.warn(`[anf][online] stock API hiccup (${(apiErr as Error).message}) — retrying once`);
               await sleep(jitter(3000));
               return readApi();
             });
-            collection = { ...(meta?.col ?? minimalCollection(watches, collectionId, skus)), skus };
-            cacheNote = ` (api ${Date.now() - t0}ms — product page challenged)`;
+            if (!watches.every((w) => collection.skus.some((s) => s.productId === w.productId))) {
+              throw new AnfParseError("a watched colorway is missing from the API reply — double-checking on the page");
+            }
+            cacheNote = ` (api ${Date.now() - t0}ms)`;
+            await apiHealth.ok(url);
+          } catch (apiErr) {
+            if (apiErr instanceof AnfBlockedError) throw apiErr; // a block is handled by the normal backoff below
+            await apiHealth.note(url, apiErr);
+            try {
+              collection = await readPage("API reply unusable");
+            } catch (pageErr) {
+              // Page blocked too: report the API's error (not a block → retried soon).
+              throw pageErr instanceof AnfBlockedError ? apiErr : pageErr;
+            }
           }
         }
       } catch (err) {

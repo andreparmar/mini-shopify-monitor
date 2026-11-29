@@ -427,23 +427,56 @@ test("category reader (hidden-colorway scanner): products, paging and family ids
   assert.throws(() => parseCategoryMeta(fixture("anf-challenge.html")), /challenge/);
 });
 
-import { minimalCollection } from "./monitor";
+import { hiddenFromWatches } from "./monitor";
+import { parseCollectionResponse } from "./stockapi";
 
-test("page challenged on a fresh start: collection built from config + API SKUs still alerts and auto-carts", () => {
-  const apiSkus = parseCollectionStockResponse(JSON.parse(fixture("anf-collection-api-nyc-taxi.json")));
-  const watch: AnfWatch = { ...homeAloneLargeRegular, collectionId: "718691" };
-  const col = minimalCollection([watch], "718691", apiSkus);
-  assert.equal(col.skus.length, apiSkus.length);
+test("API only (no product page): stock + hidden watched colorway from the watch's saved details", () => {
+  const json = JSON.parse(fixture("anf-collection-api-nyc-taxi.json"));
+  const watch: AnfWatch = {
+    ...homeAloneLargeRegular, collectionId: "718691", color: "Black", kicId: "KIC_122-6782-01837-906",
+    imageUrl: "https://img.abercrombie.com/is/image/anf/KIC_122-6782-01837-906_prod1.jpg?policy=product-large",
+  };
+  const col = parseCollectionResponse(json, "718691", HOME_ALONE, hiddenFromWatches([watch]));
+  assert.equal(col.skus.length, parseCollectionStockResponse(json).length);
   const ev = evaluateWatch(col, watch, {});
   assert.ok(ev.colorway, "watched colorway present");
   assert.equal(ev.colorway!.name, "Home Alone Crew Sweatshirt");
-  // Restock alert renders without photo / color / item # (none known without the page).
+  assert.equal(ev.colorway!.hidden, true);
   const sku = { ...ev.matching[0], available: true, inventory: 3 };
   const msg = buildAnfRestockMessage(ev.colorway!, [sku], "RESTOCK", "", undefined, { outcomes: [{ shortSku: sku.shortSku, status: "added", units: 1 }] });
   assert.match(msg.title, /IN YOUR BAG · RESTOCK · Home Alone Crew Sweatshirt/);
-  assert.equal(msg.attach, undefined);
-  assert.doesNotMatch(msg.message, /#/);
+  assert.equal(msg.attach, watch.imageUrl);
+  assert.match(msg.message, /#122-6782-01837-906/);
+  assert.match(msg.message, /Black/);
   assert.equal(msg.click, watch.pdpUrl);
+});
+
+test("API only: visible colorways get names/photos/item #s from the API's products[]", () => {
+  const json = JSON.parse(fixture("anf-collection-api-nyc-taxi.json"));
+  const visibleId = json.data.collection.collection.skus.find((s: any) => s.productId !== HOME_ALONE).productId;
+  json.data.collection.collection.products = [{
+    productId: visibleId, productName: "NYC Taxi Crew Sweatshirt", swatchName: "warm beige", colorFamily: "White",
+    kicId: "KIC_122-6786-01850-178", gender: "M", webItemNumber: "718691/122-6786-01850-178", storeItemNumber: "122-488-01850-178",
+    productPageUrl: "/shop/us/p/nyc-taxi-crew-sweatshirt-63899391?seq=01",
+    imageSet: { prod: [{ largeMainImageSrc: "https://img.abercrombie.com/is/image/anf/KIC_122-6786-01850-178_prod1?policy=product-large" }], model: [] },
+  }];
+  const col = parseCollectionResponse(json, "718691", HOME_ALONE, hiddenFromWatches([homeAloneLargeRegular]));
+  const visible = col.colorways.find((c) => c.productId === visibleId)!;
+  assert.equal(visible.name, "NYC Taxi Crew Sweatshirt");
+  assert.equal(visible.color, "warm beige");
+  assert.equal(visible.hidden, false);
+  assert.equal(visible.pdpUrl, "https://www.abercrombie.com/shop/us/p/nyc-taxi-crew-sweatshirt-63899391?seq=01");
+  assert.match(visible.imageUrl, /KIC_122-6786-01850-178_prod1\.jpg/);
+  // Every SKU's colorway is represented; the unwatched hidden ones get a placeholder name.
+  assert.deepEqual(new Set(col.colorways.map((c) => c.productId)), new Set(col.skus.map((s) => s.productId)));
+  assert.equal(col.colorways.find((c) => c.productId === HOME_ALONE)!.name, "Home Alone Crew Sweatshirt");
+});
+
+test("API reply problems never read as sold out", () => {
+  const h = hiddenFromWatches([homeAloneLargeRegular]);
+  assert.throws(() => parseCollectionResponse({ data: { collection: { collectionApiSuccess: false } } }, "718691", HOME_ALONE, h), /collectionApiSuccess=false/);
+  assert.throws(() => parseCollectionResponse({ data: { collection: { collectionApiSuccess: true, collection: { skus: [] } } } }, "718691", HOME_ALONE, h), /no SKUs/);
+  assert.throws(() => parseCollectionResponse({ errors: [{ message: "boom" }] }, "718691", HOME_ALONE, h), /boom/);
 });
 
 test("pacer: every wait stays inside the range, never near the previous one, and leans short", () => {
@@ -504,18 +537,3 @@ test("A&F alerts use NTFY_TOPIC_ANF when set, otherwise fall back to NTFY_TOPIC"
   assert.equal(anfTopic({ NTFY_TOPIC: "main", NTFY_TOPIC_ANF: "  " }), "main");
 });
 
-test("page-challenged fallback still gives alerts the photo, color and item # saved on the watch", () => {
-  const col = parsePdp(fixture("anf-pdp-nyc-taxi.html"));
-  const watch: AnfWatch = {
-    ...homeAloneLargeRegular, color: "Black", kicId: "KIC_122-6782-01837-906",
-    imageUrl: "https://img.abercrombie.com/is/image/anf/KIC_122-6782-01837-906_prod1.jpg?policy=product-large",
-  };
-  const mini = minimalCollection([watch], "718691", col.skus.filter((s) => s.productId === HOME_ALONE));
-  const cw = mini.colorways[0];
-  assert.equal(cw.name, "Home Alone Crew Sweatshirt");
-  assert.equal(cw.imageUrl, watch.imageUrl);
-  const msg = buildAnfRestockMessage(cw, [{ ...mini.skus[0], inventory: 3, available: true }], "RESTOCK");
-  assert.equal(msg.attach, watch.imageUrl);
-  assert.match(msg.message, /#122-6782-01837-906/);
-  assert.match(msg.message, /Black/);
-});

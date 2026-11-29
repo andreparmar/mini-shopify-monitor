@@ -153,6 +153,34 @@ export function parsePdp(html: string): AnfCollection {
   const col = rootQueryEntry(state.CACHE, "collection(")?.collection;
   if (!col || !Array.isArray(col.skus)) throw new AnfParseError("product page has no collection/skus");
 
+  const catalog = readProductCatalog(html);
+  return buildCollection(col, String(state.collectionId ?? ""), String(state.productId ?? ""), (productId, basePath, firstUrl) => {
+    const legacy = catalog.get(productId);
+    if (!legacy) return undefined;
+    const imageId = legacy?.imageSets?.prod?.[0]?.id ?? legacy?.imageSets?.model?.[0]?.id;
+    return {
+      name: legacy?.name_EN ?? legacy?.name,
+      color: legacy?.colorFamily,
+      kicId: legacy?.kicId,
+      pdpUrl: absUrl(legacy?.swatchSequence && basePath ? `${basePath}?seq=${legacy.swatchSequence}` : firstUrl),
+      imageUrl: imageId ? anfImageUrl(imageId) : "",
+      gender: legacy?.productAttrs?.gender ?? null,
+    };
+  });
+}
+
+// Details for a hidden colorway (one with SKUs but no products[] entry). The page has
+// them in its legacy productCatalog blobs; the API doesn't have them at all, so the
+// monitor uses what the CLI saved on the watch when it was added.
+export type HiddenColorwayLookup = (
+  productId: string,
+  basePath: string,
+  firstUrl: string
+) => Partial<Pick<AnfColorway, "name" | "color" | "kicId" | "pdpUrl" | "imageUrl" | "gender">> | undefined;
+
+// One "collection" object → AnfCollection. Same shape whether it came embedded in the
+// product page or straight from the CollectionSpecific API.
+export function buildCollection(col: any, collectionId: string, pageProductId: string, hidden: HiddenColorwayLookup): AnfCollection {
   const primary = sizeLabelMap(col.primarySizeArray);
   const secondary = sizeLabelMap(col.secondarySizeArray);
   const skus = parseCollectionSkus(col);
@@ -175,28 +203,26 @@ export function parsePdp(html: string): AnfCollection {
   }));
 
   const known = new Set(colorways.map((c) => c.productId));
-  const catalog = readProductCatalog(html);
   for (const productId of new Set(skus.map((s) => s.productId))) {
     if (known.has(productId)) continue;
-    const legacy = catalog.get(productId);
-    const imageId = legacy?.imageSets?.prod?.[0]?.id ?? legacy?.imageSets?.model?.[0]?.id;
+    const h = hidden(productId, basePath, firstUrl) ?? {};
     colorways.push({
       productId,
-      name: String(legacy?.name_EN ?? legacy?.name ?? `Hidden colorway ${productId}`),
-      color: String(legacy?.colorFamily ?? ""),
-      kicId: String(legacy?.kicId ?? ""),
+      name: String(h.name || `Hidden colorway ${productId}`),
+      color: String(h.color ?? ""),
+      kicId: String(h.kicId ?? ""),
       storeItemNumber: null,
       webItemNumber: null,
-      pdpUrl: absUrl(legacy?.swatchSequence && basePath ? `${basePath}?seq=${legacy.swatchSequence}` : firstUrl),
-      imageUrl: imageId ? anfImageUrl(imageId) : "",
-      gender: legacy?.productAttrs?.gender ?? null,
+      pdpUrl: h.pdpUrl || absUrl(firstUrl),
+      imageUrl: h.imageUrl ?? "",
+      gender: h.gender ?? null,
       hidden: true,
     });
   }
 
   return {
-    collectionId: String(state.collectionId ?? ""),
-    pageProductId: String(state.productId ?? ""),
+    collectionId,
+    pageProductId,
     sizeHeading: String(col.primarySizeGroupHeading ?? "Size"),
     lengthHeading: col.secondarySizeGroupHeading ?? null,
     sizes: [...primary.values()],
