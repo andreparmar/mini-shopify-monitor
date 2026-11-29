@@ -197,6 +197,39 @@ class ApiHealth {
   }
 }
 
+// ── Page-blocked fallback ────────────────────────────────────────────────────
+
+// When the product page is challenged and we have never read it (fresh restart), build
+// the collection from config + the API's SKUs. Alerts then lack the photo/color/item #,
+// but a plain alert (and auto-cart) beats a missed restock.
+export function minimalCollection(watches: AnfWatch[], collectionId: string, skus: AnfSku[]): AnfCollection {
+  const uniq = <T,>(xs: T[]) => [...new Set(xs)];
+  return {
+    collectionId,
+    pageProductId: watches[0].productId,
+    sizeHeading: "Size",
+    lengthHeading: skus.some((s) => s.length) ? "Length" : null,
+    sizes: uniq(skus.map((s) => s.size)),
+    lengths: uniq(skus.map((s) => s.length).filter((l): l is string => !!l)),
+    colorways: watches.map((w) => ({
+      productId: w.productId,
+      name: w.name,
+      color: "",
+      kicId: "",
+      storeItemNumber: null,
+      webItemNumber: null,
+      pdpUrl: w.pdpUrl,
+      imageUrl: "",
+      gender: null,
+      hidden: false,
+    })),
+    skus,
+  };
+}
+
+const PAGE_RETRY_BASE_MS = 5 * 60_000;
+const PAGE_RETRY_MAX_MS = 30 * 60_000;
+
 // ── Auto-cart ────────────────────────────────────────────────────────────────
 
 export interface CartAccount {
@@ -300,6 +333,8 @@ export async function runAnf(config: AnfConfig): Promise<void> {
 
   // Product-page metadata (names, photos, hidden colorways) per URL, refreshed every 30 min.
   const pageMeta = new Map<string, { col: AnfCollection; at: number }>();
+  // While a product page is bot-challenged, stop re-requesting it every check (5→30 min).
+  const pageRetry = new Map<string, { at: number; fails: number }>();
   const apiHealth = new ApiHealth();
   // Latest page data per URL — the store loop needs each watch's SKUs, name and photo.
   const latest = new Map<string, AnfCollection>();
@@ -369,11 +404,32 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         if (apiSkus) {
           collection = { ...meta!.col, skus: apiSkus };
         } else {
-          // Product page: names, photos, hidden colorways — and the fallback for stock.
-          const page = await client.getPage(config.cacheBust ? withGridPosition(url) : url);
-          collection = parsePdp(page.html);
-          pageMeta.set(url, { col: collection, at: Date.now() });
-          cacheNote = ` (page${metaFresh ? " fallback" : ""}, ${page.ageSec !== null ? `age ${page.ageSec}s, ` : ""}${page.xCache ?? "?"})`;
+          const retry = pageRetry.get(url);
+          const collectionId = meta?.col.collectionId ?? watches.find((w) => w.collectionId)?.collectionId;
+          try {
+            if (retry && Date.now() < retry.at) throw new AnfBlockedError("product page still challenged (waiting before retrying it)", 403);
+            // Product page: names, photos, hidden colorways — and the fallback for stock.
+            const page = await client.getPage(config.cacheBust ? withGridPosition(url) : url);
+            collection = parsePdp(page.html);
+            pageMeta.set(url, { col: collection, at: Date.now() });
+            if (retry) console.log(`[anf][online] product page readable again: ${url}`);
+            pageRetry.delete(url);
+            cacheNote = ` (page${metaFresh ? " fallback" : ""}, ${page.ageSec !== null ? `age ${page.ageSec}s, ` : ""}${page.xCache ?? "?"})`;
+          } catch (pageErr) {
+            // Page challenged/failed: read stock from the backend API instead (it isn't
+            // served the challenge). Needs the collection id — from an earlier page read,
+            // or saved on the watch. If the API fails too, that's a real outage.
+            if (!(pageErr instanceof AnfBlockedError) || !collectionId) throw pageErr;
+            if (!(retry && Date.now() < retry.at)) {
+              const fails = (retry?.fails ?? 0) + 1;
+              pageRetry.set(url, { at: Date.now() + Math.min(PAGE_RETRY_MAX_MS, PAGE_RETRY_BASE_MS * 2 ** (fails - 1)), fails });
+              console.warn(`[anf][online] product page challenged (${fails}x) — reading stock from the API instead: ${url}`);
+            }
+            const t0 = Date.now();
+            const skus = await fetchCollectionStock(client, collectionId, meta?.col.pageProductId ?? watches[0].productId, url);
+            collection = { ...(meta?.col ?? minimalCollection(watches, collectionId, skus)), skus };
+            cacheNote = ` (api ${Date.now() - t0}ms — product page challenged)`;
+          }
         }
       } catch (err) {
         await onlineHealth.failed(url, err, client);

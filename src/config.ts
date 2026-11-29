@@ -35,6 +35,7 @@ function validateAnf(anf: AnfConfig | undefined): void {
       throw new Error(`${label} pdpUrl must be an https://www.abercrombie.com/shop/... product URL`);
     }
     if (!/^\d+$/.test(w.productId ?? "")) throw new Error(`${label} productId must be numeric`);
+    if (w.collectionId !== undefined && !/^\d+$/.test(w.collectionId)) throw new Error(`${label} collectionId must be numeric`);
     if (!Array.isArray(w.sizes) || !Array.isArray(w.lengths)) {
       throw new Error(`${label} sizes and lengths must be arrays ([] = any)`);
     }

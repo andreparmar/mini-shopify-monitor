@@ -18,6 +18,7 @@ interface Candidate {
   color: string;
   productId: string;
   pdpUrl: string;
+  collectionId: string;
   hidden: boolean;
   price: string;
   sizes: string[];
@@ -58,6 +59,7 @@ function toCandidate(c: AnfColorway, col: AnfCollection, score: number): Candida
     color: c.color,
     productId: c.productId,
     pdpUrl: c.pdpUrl,
+    collectionId: col.collectionId,
     hidden: c.hidden,
     price: skus[0]?.price ?? "",
     sizes: col.sizes.filter((size) => skus.some((s) => s.size === size)),

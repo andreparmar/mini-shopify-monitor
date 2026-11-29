@@ -423,3 +423,22 @@ test("category reader (hidden-colorway scanner): products, paging and family ids
   assert.ok(meta.products.every((p) => p.pdpUrl.startsWith("https://www.abercrombie.com/shop/us/p/") && p.collectionId));
   assert.throws(() => parseCategoryMeta(fixture("anf-challenge.html")), /challenge/);
 });
+
+import { minimalCollection } from "./monitor";
+
+test("page challenged on a fresh start: collection built from config + API SKUs still alerts and auto-carts", () => {
+  const apiSkus = parseCollectionStockResponse(JSON.parse(fixture("anf-collection-api-nyc-taxi.json")));
+  const watch: AnfWatch = { ...homeAloneLargeRegular, collectionId: "718691" };
+  const col = minimalCollection([watch], "718691", apiSkus);
+  assert.equal(col.skus.length, apiSkus.length);
+  const ev = evaluateWatch(col, watch, {});
+  assert.ok(ev.colorway, "watched colorway present");
+  assert.equal(ev.colorway!.name, "Home Alone Crew Sweatshirt");
+  // Restock alert renders without photo / color / item # (none known without the page).
+  const sku = { ...ev.matching[0], available: true, inventory: 3 };
+  const msg = buildAnfRestockMessage(ev.colorway!, [sku], "RESTOCK", "", undefined, { outcomes: [{ shortSku: sku.shortSku, status: "added", units: 1 }] });
+  assert.match(msg.title, /IN YOUR BAG · RESTOCK · Home Alone Crew Sweatshirt/);
+  assert.equal(msg.attach, undefined);
+  assert.doesNotMatch(msg.message, /#/);
+  assert.equal(msg.click, watch.pdpUrl);
+});

@@ -223,7 +223,11 @@ export class AnfAccount {
       this.signingIn = (async () => {
         try {
           this.client.reset();
-          await this.client.getPage(HOME_URL);
+          // Best-effort, like a browser landing on the site first. If the PAGE is
+          // bot-challenged, carry on: the sign-in API call is not served the challenge.
+          await this.client.getPage(HOME_URL).catch((err) => {
+            console.warn(`[anf][account] home page not loaded before sign-in (${(err as Error).message}) — signing in anyway`);
+          });
           const json = await this.client.postJson(
             CUSTOMER_BFF,
             [

@@ -278,6 +278,8 @@ def add_anf_watch(config):
         return
     mode, skus = picked
     watch = {"name": c["name"], "pdpUrl": c["pdpUrl"], "productId": c["productId"], "sizes": [], "lengths": []}
+    if c.get("collectionId"):
+        watch["collectionId"] = c["collectionId"]  # lets the server read stock even if the page is challenged
     if mode == "skus":
         watch["shortSkus"] = [s["shortSku"] for s in skus]
         watch["sizeLabels"] = [sku_label(s) for s in skus]
