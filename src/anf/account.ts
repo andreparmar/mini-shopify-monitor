@@ -243,6 +243,7 @@ export class AnfAccount {
           const { userId } = parseLoginResponse(json);
           this.userId = userId;
           this.signedInAt = Date.now();
+          console.log(`[anf][account] signed in (account ${userId})`);
         } catch (err) {
           if (err instanceof AnfLoginRejectedError) this.rejected = err.message;
           throw err;

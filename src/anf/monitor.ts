@@ -5,7 +5,7 @@ import { AnfBlockedError, AnfClient } from "./http";
 import { AnfParseError, parsePdp, watchCovers, withGridPosition } from "./parse";
 import { fetchCollectionStock } from "./stockapi";
 import { searchStoreStock, type AnfStoreStock } from "./stores";
-import { AnfAccount, AnfLoginRejectedError, readAccountCredentials } from "./account";
+import { AnfAccount, readAccountCredentials } from "./account";
 import type { AnfCartOutcome, AnfCartResult, AnfCollection, AnfColorway, AnfConfig, AnfSku, AnfStateMap, AnfWatch } from "./types";
 
 const STATE_NAME = "anf";
@@ -14,7 +14,6 @@ const FAILURES_BEFORE_HEALTH_ALERT = 3;
 const DEFAULT_STORE_INTERVAL_S = 120;
 const STORE_DATA_FRESH_MS = 10 * 60_000; // attach store stock to online alerts if this recent
 const META_REFRESH_MS = 30 * 60_000; // re-read the product page for names/photos this often
-const ACCOUNT_CHECK_MS = 20 * 60_000; // "still signed in?" check for auto-cart, ±25%
 const AUTO_CART_TIMEOUT_MS = 25_000; // never hold a restock alert longer than this
 
 // After a block/error, stop hitting that endpoint for a while instead of polling straight
@@ -297,9 +296,12 @@ export async function autoCart(
   }
 }
 
-// Signs in for auto-cart (if any watch wants it) and keeps the session alive with a quiet
-// check every ~20 min. Wrong credentials stop it for good (retrying could lock the
-// account); blocks/network errors back off and retry.
+// Auto-cart account. Sign-in is LAZY: the server never touches your account until a watched
+// item restocks — then addToBag() checks the session, signs in if needed, and adds. No
+// startup sign-in and no periodic "still signed in?" check, so a quiet day means zero
+// account traffic from Railway's datacenter IP. Wrong credentials stop sign-in for good
+// (AnfAccount remembers the rejection, so the account can't get locked); any failure
+// only adds a "Couldn't add" line to the restock alert, which always goes out.
 async function startAccount(config: AnfConfig): Promise<{ account: AnfAccount | null; reason: () => string }> {
   const wanted = config.watches.filter((w) => w.autoCart);
   if (wanted.length === 0) {
@@ -316,40 +318,9 @@ async function startAccount(config: AnfConfig): Promise<{ account: AnfAccount | 
   }
 
   const account = new AnfAccount(creds);
-  let failures = 0;
-  let announced = false;
-  const check = async () => {
-    try {
-      const reSignedIn = await account.ensureSignedIn();
-      if (failures >= 2) await safeHealthAlert("A&F auto-cart recovered", "Signed in to your A&F account again — restocks will be added to your bag.");
-      if (failures > 0 || !announced) {
-        console.log(`[anf][account] signed in (account ${account.userId}) — auto-cart on for ${wanted.length} watch(es)`);
-        announced = true;
-      } else {
-        const what = reSignedIn ? "A&F had dropped the session — signed in again" : "still signed in";
-        console.log(`[anf][account] ${what} — next check in ~${Math.round(ACCOUNT_CHECK_MS / 60_000)} min`);
-      }
-      failures = 0;
-      setTimeout(check, jitter(ACCOUNT_CHECK_MS));
-    } catch (err) {
-      failures++;
-      const msg = (err as Error).message;
-      if (err instanceof AnfLoginRejectedError) {
-        console.error(`[anf][account] auto-cart OFF — ${msg}`);
-        await safeHealthAlert("A&F auto-cart is OFF", `${msg}\nFix ANF_EMAIL / ANF_PASSWORD in cli.py → A&F watches → A&F account, then redeploy. (Not retrying, so the account can't get locked.)`);
-        return; // stop for good
-      }
-      const wait = backoffMs(failures, err instanceof AnfBlockedError ? err.retryAfterSec : null);
-      console.error(`[anf][account] sign-in check failed (${failures}x): ${msg} — retrying in ${Math.round(wait / 1000)}s`);
-      if (failures === 2) {
-        await safeHealthAlert("A&F auto-cart can't sign in", `Restock alerts still work, but items won't be added to your bag until this recovers.\n${msg}`);
-      }
-      setTimeout(check, wait);
-    }
-  };
-  // In the background: monitoring starts right away, and a restock that lands mid-sign-in
-  // simply joins the same sign-in attempt (AnfAccount shares one in-flight sign-in).
-  void check();
+  console.log(
+    `[anf][account] auto-cart on for ${wanted.length} watch(es) — signs in only when an item restocks (no sign-in until then)`
+  );
   return {
     account,
     reason: () => account.rejectedReason ?? "not signed in to your A&F account",
