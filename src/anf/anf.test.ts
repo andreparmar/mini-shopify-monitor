@@ -6,7 +6,7 @@ import { isChallengePage, normalizeSize, parseCategoryMeta, parsePdp, parseSearc
 import { backoffMs, evaluateStores, evaluateWatch, readStoreLocation } from "./monitor";
 import { Pacer, paceRange } from "./monitor";
 import { buildSnapshotEmbed, dueSlot, zonedClock } from "./stats";
-import { buildAnfDiscordPayload, buildAnfPriceLine, buildAnfRestockMessage, discordWebhookFor } from "../notifier";
+import { anfTopic, buildAnfDiscordPayload, buildAnfPriceLine, buildAnfRestockMessage, discordWebhookFor } from "../notifier";
 import { parseStoreLocatorResponse } from "./stores";
 import { parseCollectionStockResponse } from "./stockapi";
 import type { AnfSku, AnfStateMap, AnfWatch } from "./types";
@@ -495,4 +495,10 @@ test("snapshot embed: green when clean, yellow with blocks, red when online chec
   assert.match(yellow.embeds[0].description, /3 blocked/);
   const red = buildSnapshotEmbed({ ...base, lastOk: { online: now - 3_600_000, "in-store": null }, window: win() }, watches, pace, now) as any;
   assert.match(red.embeds[0].description, /aren't succeeding/);
+});
+
+test("A&F alerts use NTFY_TOPIC_ANF when set, otherwise fall back to NTFY_TOPIC", () => {
+  assert.equal(anfTopic({ NTFY_TOPIC: "main", NTFY_TOPIC_ANF: "anf-only" }), "anf-only");
+  assert.equal(anfTopic({ NTFY_TOPIC: "main" }), "main");
+  assert.equal(anfTopic({ NTFY_TOPIC: "main", NTFY_TOPIC_ANF: "  " }), "main");
 });

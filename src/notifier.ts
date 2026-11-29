@@ -5,6 +5,12 @@ import type { AnfStoreStock } from "./anf/stores";
 import { stats } from "./anf/stats";
 
 const NTFY_TOPIC = process.env.NTFY_TOPIC!;
+// A&F alerts + A&F health warnings can go to their own topic (set NTFY_TOPIC_ANF in .env /
+// Railway — never in config.json, the repo is public). Falls back to the main topic if unset,
+// so a missing setting never silently drops alerts.
+export function anfTopic(env = process.env): string {
+  return env.NTFY_TOPIC_ANF?.trim() || env.NTFY_TOPIC!;
+}
 const NTFY_BASE = "https://ntfy.sh";
 const RETRY_DELAYS_MS = [2000, 5000];
 
@@ -130,7 +136,7 @@ async function publishJson(msg: Omit<NtfyJsonMessage, "topic">): Promise<void> {
   await postWithRetry(NTFY_BASE, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ topic: NTFY_TOPIC, ...msg }),
+    body: JSON.stringify({ topic: anfTopic(), ...msg }),
   });
 }
 
