@@ -35,24 +35,6 @@
           "HOME_ALONE"
         ],
         "autoCart": true
-      },
-      {
-        "name": "TEST auto-cart \u2014 Classic Essential Tee",
-        "pdpUrl": "https://www.abercrombie.com/shop/us/p/classic-essential-tee-61737319?seq=01",
-        "productId": "61739319",
-        "sizes": [
-          "L"
-        ],
-        "lengths": [
-          "Regular"
-        ],
-        "shortSkus": [
-          "665162274"
-        ],
-        "sizeLabels": [
-          "L Regular"
-        ],
-        "autoCart": true
       }
     ],
     "discordUsername": "Abercrombie & Fitch",
