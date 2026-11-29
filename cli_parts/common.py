@@ -70,26 +70,6 @@ def write_env_file(updates):
 
     print("  ✓ .env saved locally (gitignored — never committed)")
 
-# ── Railway variables ────────────────────────────────────────────────────────
-
-def sync_env_to_railway(pairs, what):
-    """Pushes KEY=VALUE pairs to Railway variables (no redeploy). Secrets stay off GitHub."""
-    pairs = {k: v for k, v in pairs.items() if v}
-    if not pairs:
-        return
-    if not questionary.confirm(f"Sync {what} to Railway now?", default=True).ask():
-        print(f"  (Not synced — the server won't have {what} until you sync.)")
-        return
-    result = subprocess.run(
-        ["railway", "variable", "set", *[f"{k}={v}" for k, v in pairs.items()], "--skip-deploys"],
-        capture_output=True, text=True, cwd=REPO_ROOT,
-    )
-    if result.returncode != 0:
-        print(f"  ✗ Railway sync failed:\n{result.stderr.strip()}")
-    else:
-        print(f"  ✓ {what} synced to Railway ({', '.join(pairs)}) — applies on next deploy")
-
-
 # ── Fly.io secrets (the server) ──────────────────────────────────────────────
 
 def fly_app():

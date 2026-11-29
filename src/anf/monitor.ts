@@ -123,7 +123,7 @@ export function evaluateStores(
 // ── Shared helpers ───────────────────────────────────────────────────────────
 
 // Centre of the store search: ANF_STORE_LOCATION="lat,lng" (set by the CLI, synced to
-// Railway). Kept out of config.json because the repo is public.
+// Fly secrets). Kept out of config.json because the repo is public.
 export function readStoreLocation(env = process.env): { latitude: number; longitude: number; label: string } | null {
   const m = (env.ANF_STORE_LOCATION ?? "").match(/^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/);
   if (!m) return null;
@@ -299,7 +299,7 @@ export async function autoCart(
 // Auto-cart account. Sign-in is LAZY: the server never touches your account until a watched
 // item restocks — then addToBag() checks the session, signs in if needed, and adds. No
 // startup sign-in and no periodic "still signed in?" check, so a quiet day means zero
-// account traffic from Railway's datacenter IP. Wrong credentials stop sign-in for good
+// account traffic from the server's datacenter IP. Wrong credentials stop sign-in for good
 // (AnfAccount remembers the rejection, so the account can't get locked); any failure
 // only adds a "Couldn't add" line to the restock alert, which always goes out.
 async function startAccount(config: AnfConfig): Promise<{ account: AnfAccount | null; reason: () => string }> {
@@ -313,7 +313,7 @@ async function startAccount(config: AnfConfig): Promise<{ account: AnfAccount | 
   if (!creds) {
     const reason = "ANF_EMAIL / ANF_PASSWORD aren't set on the server";
     console.error(`[anf][account] auto-cart OFF — ${reason}`);
-    await safeHealthAlert("A&F auto-cart is OFF", `${reason}. Set them in cli.py → A&F watches → A&F account, then redeploy.`);
+    await safeHealthAlert("A&F auto-cart is OFF", `${reason}. Set them in cli.py → A&F watches → A&F account → Set email + password (it saves them on Fly).`);
     return { account: null, reason: () => reason };
   }
 
@@ -432,7 +432,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
     console.error("[anf][ERROR] in-store watches configured but ANF_STORE_LOCATION is not set — in-store checks disabled");
     await safeHealthAlert(
       "A&F in-store checks are OFF",
-      "Some watches have in-store stores, but ANF_STORE_LOCATION isn't set on the server. Re-run the store setup in cli.py and sync to Railway."
+      "Some watches have in-store stores, but ANF_STORE_LOCATION isn't set on the server. Re-run the store setup in cli.py and sync to Fly."
     );
   }
 

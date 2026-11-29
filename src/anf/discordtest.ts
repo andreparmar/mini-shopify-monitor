@@ -7,7 +7,7 @@ import path from "path";
 import { buildAnfDiscordPayload, discordWebhookFor, postDiscord } from "../notifier";
 import { parsePdp } from "./parse";
 
-// Local runs don't load .env automatically (Railway injects env vars itself).
+// Local runs don't load .env automatically (Fly injects secrets as env vars itself).
 export function loadDotEnv(file = path.join(process.cwd(), ".env")): void {
   if (!fs.existsSync(file)) return;
   for (const line of fs.readFileSync(file, "utf-8").split("\n")) {

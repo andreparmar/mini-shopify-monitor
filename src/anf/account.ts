@@ -191,7 +191,7 @@ export function parseAddToBag(json: any): { unitsAdded: number } {
 
 // ── Credentials ──────────────────────────────────────────────────────────────
 
-// ANF_EMAIL / ANF_PASSWORD — env only (Railway variables / local .env). Never config.json:
+// ANF_EMAIL / ANF_PASSWORD — env only (Fly secrets / local .env). Never config.json:
 // the repo is public.
 export function readAccountCredentials(env = process.env): { email: string; password: string } | null {
   const email = (env.ANF_EMAIL ?? "").trim();

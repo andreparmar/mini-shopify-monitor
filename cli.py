@@ -17,8 +17,8 @@ from cli_parts.common import (
     load_config,
     read_env_file,
     save_config,
-    sync_env_to_railway,
     sync_env_to_server,
+    unset_server_secrets,
     fly_app,
     fly_secret_names,
     write_env_file,
@@ -397,7 +397,7 @@ def edit_anf_discord_style(config):
 # ── A&F account (auto-cart) ──────────────────────────────────────────────────
 # The server signs in to YOUR A&F account and, on an online restock, adds the size to your
 # bag. A&F's bag lives on the account, so it's there when you open the alert on your phone.
-# Email + password live in .env + Railway variables only — the repo is public.
+# Email + password live in .env + Fly secrets only — the repo is public.
 
 def anf_account_saved():
     env = read_env_file()
@@ -431,7 +431,7 @@ def edit_anf_account(config):
     action = questionary.select(
         "Account:",
         choices=["Set email + password", "Turn auto-cart on/off for a watch", "Test sign-in (changes nothing)",
-                 "Test add-to-bag (adds + removes a cheap tee)", "Sync account to Railway", "Remove account", "← Back"],
+                 "Test add-to-bag (adds + removes a cheap tee)", "Sync account to Fly", "Remove account", "← Back"],
     ).ask()
     if not action or action == "← Back":
         return
@@ -449,7 +449,7 @@ def edit_anf_account(config):
             return
         write_env_file({"ANF_EMAIL": email.strip(), "ANF_PASSWORD": password})
         if check_anf_account():
-            sync_env_to_railway({"ANF_EMAIL": email.strip(), "ANF_PASSWORD": password}, "your A&F sign-in")
+            sync_env_to_server({"ANF_EMAIL": email.strip(), "ANF_PASSWORD": password}, "your A&F sign-in")
             if not any(w.get("autoCart") for w in anf_config(config)["watches"]):
                 edit_anf_auto_cart(config)
         else:
@@ -462,16 +462,23 @@ def edit_anf_account(config):
     elif action.startswith("Test add-to-bag"):
         if check_anf_account(roundtrip=True):
             print("  ✓ Auto-cart works end to end on your account")
-    elif action == "Sync account to Railway":
+    elif action == "Sync account to Fly":
         if not anf_account_saved():
             print("  ✗ Nothing saved to sync.")
             return
-        sync_env_to_railway({"ANF_EMAIL": env["ANF_EMAIL"], "ANF_PASSWORD": env["ANF_PASSWORD"]}, "your A&F sign-in")
+        sync_env_to_server({"ANF_EMAIL": env["ANF_EMAIL"], "ANF_PASSWORD": env["ANF_PASSWORD"]}, "your A&F sign-in")
     elif action == "Remove account":
-        if not questionary.confirm("Remove your A&F sign-in from .env? (Railway keeps it until you delete it there)", default=False).ask():
+        if not questionary.confirm("Remove your A&F sign-in from .env and from Fly?", default=False).ask():
             return
         write_env_file({"ANF_EMAIL": "", "ANF_PASSWORD": ""})
-        print("  ✓ Removed locally. To remove from the server: railway variable delete ANF_EMAIL ANF_PASSWORD")
+        print("  ✓ Removed from .env")
+        removed = unset_server_secrets(["ANF_EMAIL", "ANF_PASSWORD"])
+        if removed:
+            print(f"  ✓ Removed from Fly ({removed} secret(s)) — the monitor restarts with auto-cart off")
+        elif fly_secret_names() is None:
+            print(f"  ⚠ Couldn't reach Fly (run `fly auth login`), then: fly secrets unset ANF_EMAIL ANF_PASSWORD -a {fly_app() or '<app>'}")
+        else:
+            print("  (Fly didn't have it — nothing to remove there.)")
 
 def edit_anf_auto_cart(config):
     watches = anf_config(config)["watches"]
@@ -671,8 +678,7 @@ def push_preflight():
         if "NTFY_TOPIC" in missing:
             print("  ✗ NTFY_TOPIC isn't set on Fly — the server would refuse to start. Set it first.")
             return False, notes
-        # The auto-cart sign-in is never copied by this tool — set it yourself with `fly secrets set` if you use it.
-        fixable = {k: env[k] for k in missing if env.get(k) and k not in ("ANF_EMAIL", "ANF_PASSWORD")}
+        fixable = {k: env[k] for k in missing if env.get(k)}
         if "ANF_STORE_LOCATION" in fixable and env.get("ANF_STORE_LOCATION_LABEL"):
             fixable["ANF_STORE_LOCATION_LABEL"] = env["ANF_STORE_LOCATION_LABEL"]
         if fixable:

@@ -7,7 +7,7 @@
 //   npm run anf-hidden -- --depts mens-graphic-tees-tops,mens-hoodies-and-sweatshirts-tops --name sweats-graphics
 //                                       just those categories (reuses families the full scan already checked)
 //
-// Run it from your Mac, not Railway: it uses a different IP than the live monitor, so a
+// Run it from your Mac, not the server: it uses a different IP than the live monitor, so a
 // scan can never put the monitor at risk. Paced ~3-5s per request; stops on any 429/403.
 // Output: data/anf-hidden-mens.txt (readable) + .json (progress / full data).
 

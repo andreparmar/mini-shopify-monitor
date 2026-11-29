@@ -6,7 +6,7 @@ import { stats } from "./anf/stats";
 
 const NTFY_TOPIC = process.env.NTFY_TOPIC!;
 // A&F alerts + A&F health warnings can go to their own topic (set NTFY_TOPIC_ANF in .env /
-// Railway — never in config.json, the repo is public). Falls back to the main topic if unset,
+// Fly secrets — never in config.json, the repo is public). Falls back to the main topic if unset,
 // so a missing setting never silently drops alerts.
 export function anfTopic(env = process.env): string {
   return env.NTFY_TOPIC_ANF?.trim() || env.NTFY_TOPIC!;

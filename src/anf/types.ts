@@ -68,7 +68,7 @@ export interface AnfWatch {
   productId: string; // the colorway to watch
   // A&F collection id (e.g. "718691"). Lets stock be read straight from the backend API
   // even when the product PAGE is bot-challenged (e.g. right after a restart onto a
-  // flagged Railway IP) — the API answers where the page doesn't.
+  // flagged datacenter IP) — the API answers where the page doesn't.
   collectionId?: string;
   // Exact SKUs (colorway x size x length) picked in the CLI. When set, this is the
   // source of truth and sizes/lengths are informational only.
