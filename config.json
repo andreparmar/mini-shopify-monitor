@@ -44,6 +44,28 @@
         "color": "Black",
         "kicId": "KIC_122-6782-01837-906",
         "imageUrl": "https://img.abercrombie.com/is/image/anf/KIC_122-6782-01837-906_prod1.jpg?policy=product-large"
+      },
+      {
+        "name": "New England Patriots Muscle Tank",
+        "pdpUrl": "https://www.abercrombie.com/shop/us/p/new-england-patriots-muscle-tank-63313991?seq=10",
+        "productId": "63313991",
+        "sizes": [
+          "L"
+        ],
+        "lengths": [
+          "Regular"
+        ],
+        "color": "cream-patriots",
+        "collectionId": "707730",
+        "shortSkus": [
+          "672707332"
+        ],
+        "sizeLabels": [
+          "L Regular"
+        ],
+        "discord": [
+          "HOME_ALONE"
+        ]
       }
     ],
     "discordUsername": "Abercrombie & Fitch",
