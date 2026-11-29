@@ -397,7 +397,9 @@ def edit_anf_discord_style(config):
 # ── A&F account (auto-cart) ──────────────────────────────────────────────────
 # The server signs in to YOUR A&F account and, on an online restock, adds the size to your
 # bag. A&F's bag lives on the account, so it's there when you open the alert on your phone.
-# Email + password live in .env + Fly secrets only — the repo is public.
+# Fly's IP is blocked from A&F's sign-in call (HTTP 403), so the Mac signs in and hands the
+# server its session (ANF_SESSION). Email, password and session live in .env + Fly secrets
+# only — the repo is public.
 
 def anf_account_saved():
     env = read_env_file()
@@ -412,6 +414,22 @@ def ask_anf_auto_cart(default):
     if not anf_account_saved():
         print("  (Auto-cart needs your A&F sign-in: A&F watches → A&F account. You can turn it on later.)")
     return bool(questionary.confirm("Auto-add to your A&F bag when it restocks online? (1 of each restocked size)", default=default).ask())
+
+def send_anf_session():
+    """Signs in from this Mac and saves the session on Fly (with email + password). True if it worked."""
+    res = run_anf_node("accountcheck.ts", ["export"], "Signing in to A&F from this Mac")
+    if res.get("kind") != "ok" or not res.get("session"):
+        print(f"  ✗ {res.get('error', 'sign-in failed')}")
+        return False
+    write_env_file({"ANF_SESSION": res["session"]})
+    env = read_env_file()
+    sync_env_to_server(
+        {"ANF_EMAIL": env.get("ANF_EMAIL", ""), "ANF_PASSWORD": env.get("ANF_PASSWORD", ""), "ANF_SESSION": res["session"]},
+        "your A&F session",
+    )
+    print("  The server now uses this Mac's sign-in (Fly's IP can't sign in itself). If it's ever signed out,")
+    print("  you'll get an alert — just run this again.")
+    return True
 
 def check_anf_account(roundtrip=False):
     res = run_anf_node("accountcheck.ts", ["roundtrip"] if roundtrip else [],
@@ -430,8 +448,8 @@ def edit_anf_account(config):
     print("  The server signs in as you and adds restocks to YOUR bag; you open the alert and check out.")
     action = questionary.select(
         "Account:",
-        choices=["Set email + password", "Turn auto-cart on/off for a watch", "Test sign-in (changes nothing)",
-                 "Test add-to-bag (adds + removes a cheap tee)", "Sync account to Fly", "Remove account", "← Back"],
+        choices=["Sign in on this Mac → send to Fly", "Set email + password", "Turn auto-cart on/off for a watch",
+                 "Test sign-in (changes nothing)", "Test add-to-bag (adds + removes a cheap tee)", "Remove account", "← Back"],
     ).ask()
     if not action or action == "← Back":
         return
@@ -448,12 +466,16 @@ def edit_anf_account(config):
             print("  ✗ Not saved — passwords with leading/trailing spaces can't be stored in .env safely.")
             return
         write_env_file({"ANF_EMAIL": email.strip(), "ANF_PASSWORD": password})
-        if check_anf_account():
-            sync_env_to_server({"ANF_EMAIL": email.strip(), "ANF_PASSWORD": password}, "your A&F sign-in")
+        if send_anf_session():
             if not any(w.get("autoCart") for w in anf_config(config)["watches"]):
                 edit_anf_auto_cart(config)
         else:
             print("  Saved locally, NOT synced — fix the sign-in first (wrong details would make the server stop auto-cart).")
+    elif action == "Sign in on this Mac → send to Fly":
+        if not anf_account_saved():
+            print("  ✗ No email + password saved yet — choose “Set email + password” first.")
+            return
+        send_anf_session()
     elif action == "Turn auto-cart on/off for a watch":
         edit_anf_auto_cart(config)
     elif action == "Test sign-in (changes nothing)":
@@ -462,21 +484,16 @@ def edit_anf_account(config):
     elif action.startswith("Test add-to-bag"):
         if check_anf_account(roundtrip=True):
             print("  ✓ Auto-cart works end to end on your account")
-    elif action == "Sync account to Fly":
-        if not anf_account_saved():
-            print("  ✗ Nothing saved to sync.")
-            return
-        sync_env_to_server({"ANF_EMAIL": env["ANF_EMAIL"], "ANF_PASSWORD": env["ANF_PASSWORD"]}, "your A&F sign-in")
     elif action == "Remove account":
         if not questionary.confirm("Remove your A&F sign-in from .env and from Fly?", default=False).ask():
             return
-        write_env_file({"ANF_EMAIL": "", "ANF_PASSWORD": ""})
+        write_env_file({"ANF_EMAIL": "", "ANF_PASSWORD": "", "ANF_SESSION": ""})
         print("  ✓ Removed from .env")
-        removed = unset_server_secrets(["ANF_EMAIL", "ANF_PASSWORD"])
+        removed = unset_server_secrets(["ANF_EMAIL", "ANF_PASSWORD", "ANF_SESSION"])
         if removed:
             print(f"  ✓ Removed from Fly ({removed} secret(s)) — the monitor restarts with auto-cart off")
         elif fly_secret_names() is None:
-            print(f"  ⚠ Couldn't reach Fly (run `fly auth login`), then: fly secrets unset ANF_EMAIL ANF_PASSWORD -a {fly_app() or '<app>'}")
+            print(f"  ⚠ Couldn't reach Fly (run `fly auth login`), then: fly secrets unset ANF_EMAIL ANF_PASSWORD ANF_SESSION -a {fly_app() or '<app>'}")
         else:
             print("  (Fly didn't have it — nothing to remove there.)")
 
@@ -636,7 +653,7 @@ def push_preflight():
         private.append("a Discord webhook URL")
     if re.search(r'"(latitude|longitude)"\s*:', text):
         private.append("map coordinates")
-    for key in ("ANF_STORE_LOCATION", "ANF_STORE_ZIP", "ANF_EMAIL", "ANF_PASSWORD"):
+    for key in ("ANF_STORE_LOCATION", "ANF_STORE_ZIP", "ANF_EMAIL", "ANF_PASSWORD", "ANF_SESSION"):
         val = env.get(key, "").strip()
         if val and val in text:
             private.append(f"your {key}")
@@ -670,6 +687,8 @@ def push_preflight():
             needed.add("ANF_STORE_LOCATION")
         if w.get("autoCart"):
             needed.update({"ANF_EMAIL", "ANF_PASSWORD"})
+            if env.get("ANF_SESSION"):
+                needed.add("ANF_SESSION")
     names = fly_secret_names()
     if names is None:
         print("  ⚠ Couldn't read Fly secrets (run `fly auth login`) — skipping that check.")

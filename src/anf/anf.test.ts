@@ -537,3 +537,23 @@ test("A&F alerts use NTFY_TOPIC_ANF when set, otherwise fall back to NTFY_TOPIC"
   assert.equal(anfTopic({ NTFY_TOPIC: "main", NTFY_TOPIC_ANF: "  " }), "main");
 });
 
+
+import { AnfAccount, decodeSession, encodeSession } from "./account";
+
+test("saved session: round-trips, drops Fastly cookies, rejects junk, never signs in without a password", async () => {
+  const raw = encodeSession({
+    v: 1, userId: "123", savedAt: 1_700_000_000_000,
+    cookies: [["WC_AUTHENTICATION_123", "abc", null], ["WC_PERSISTENT", "p", Date.now() + 86_400_000], ["_fs_cd_cp_x", "clearance", null]],
+  });
+  const s = decodeSession(raw);
+  assert.equal(s.userId, "123");
+  assert.equal(s.cookies.length, 3);
+  assert.throws(() => decodeSession("not-a-session"), /couldn't decode|isn't a signed-in/);
+  assert.throws(() => decodeSession(encodeSession({ v: 1, userId: "1", savedAt: 0, cookies: [["WC_PERSISTENT", "p", null]] })), /no WC_AUTHENTICATION/);
+
+  const acct = new AnfAccount(null, s);
+  assert.equal(acct.userId, "123");
+  const exported = decodeSession(acct.exportSession());
+  assert.deepEqual(exported.cookies.map((c) => c[0]).sort(), ["WC_AUTHENTICATION_123", "WC_PERSISTENT"], "Fastly cookie not carried");
+  await assert.rejects(() => acct.signIn(), /no password to sign in with — re-sync it from your Mac/);
+});

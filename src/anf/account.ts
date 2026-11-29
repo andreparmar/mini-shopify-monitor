@@ -16,7 +16,7 @@
 // occasional "still signed in?" check, adds on restock), so polling volume never touches
 // your account, and a polling block/reset never signs you out.
 
-import { AnfClient } from "./http";
+import { AnfClient, type ExportedCookie } from "./http";
 import type { AnfCartOutcome } from "./types";
 
 const ORIGIN = "https://www.abercrombie.com";
@@ -199,6 +199,48 @@ export function readAccountCredentials(env = process.env): { email: string; pass
   return email && password ? { email, password } : null;
 }
 
+// ── Saved session (sign in on the Mac, use it on the server) ─────────────────
+//
+// The server's datacenter IP gets HTTP 403 on A&F's sign-in call, but the signed-in
+// account calls (session check, bag, add-to-bag) go through. So the CLI signs in from
+// your Mac (home internet) and hands the session cookies to the server as ANF_SESSION
+// (a Fly secret — it's as sensitive as the password, never in the repo).
+
+export interface AnfSavedSession {
+  v: 1;
+  userId: string;
+  savedAt: number;
+  cookies: ExportedCookie[];
+}
+
+// Fastly's challenge/clearance cookies are tied to the machine that earned them —
+// replaying them from another IP is pointless at best, so they're never carried over.
+const NOT_CARRIED = /^_fs/;
+
+export function encodeSession(s: AnfSavedSession): string {
+  return Buffer.from(JSON.stringify(s)).toString("base64url");
+}
+
+export function decodeSession(raw: string): AnfSavedSession {
+  let s: any;
+  try {
+    s = JSON.parse(Buffer.from(raw.trim(), "base64url").toString("utf8"));
+  } catch {
+    throw new Error("ANF_SESSION isn't a saved A&F session (couldn't decode it)");
+  }
+  if (s?.v !== 1 || !s.userId || !Array.isArray(s.cookies) || !s.cookies.some((c: any) => /^WC_AUTHENTICATION_/.test(c?.[0]))) {
+    throw new Error("ANF_SESSION isn't a signed-in A&F session (no WC_AUTHENTICATION cookie)");
+  }
+  return s as AnfSavedSession;
+}
+
+export function readAccountSession(env = process.env): string | null {
+  const raw = (env.ANF_SESSION ?? "").trim();
+  return raw || null;
+}
+
+export const RESYNC_HINT = "re-sync it from your Mac: cli.py → A&F watches → A&F account → Sign in on this Mac → send to Fly";
+
 // ── Session ──────────────────────────────────────────────────────────────────
 
 export class AnfAccount {
@@ -207,8 +249,29 @@ export class AnfAccount {
   private signedInAt = 0;
   private rejected: string | null = null; // set once A&F rejects the credentials
   userId: string | null = null;
+  readonly savedSessionAt: number | null = null; // set when running on a session from the Mac
 
-  constructor(private readonly creds: { email: string; password: string }) {}
+  // creds: sign in with email/password (works from home internet; blocked from the server).
+  // saved: a session signed in elsewhere — used as-is, no sign-in call needed.
+  constructor(private readonly creds: { email: string; password: string } | null, saved?: AnfSavedSession) {
+    if (saved) {
+      this.client.importCookies(saved.cookies.filter(([name]) => !NOT_CARRIED.test(name)));
+      this.userId = saved.userId;
+      this.signedInAt = saved.savedAt;
+      this.savedSessionAt = saved.savedAt;
+    }
+  }
+
+  // This session's cookies, ready to hand to another machine (see AnfSavedSession).
+  exportSession(): string {
+    if (!this.userId || !this.signedInAt) throw new Error("not signed in — nothing to export");
+    return encodeSession({
+      v: 1,
+      userId: this.userId,
+      savedAt: Date.now(),
+      cookies: this.client.exportCookies().filter(([name]) => !NOT_CARRIED.test(name)),
+    });
+  }
 
   // Why sign-in is permanently off (bad credentials), or null.
   get rejectedReason(): string | null {
@@ -219,6 +282,8 @@ export class AnfAccount {
   // then the sign-in call. Concurrent callers share one attempt.
   async signIn(): Promise<void> {
     if (this.rejected) throw new AnfLoginRejectedError(this.rejected);
+    if (!this.creds) throw new Error(`the saved session is signed out and there's no password to sign in with — ${RESYNC_HINT}`);
+    const creds = this.creds;
     if (!this.signingIn) {
       this.signingIn = (async () => {
         try {
@@ -233,7 +298,7 @@ export class AnfAccount {
             [
               {
                 operationName: "LOGIN_MUTATION",
-                variables: { email: this.creds.email, password: this.creds.password, keepMeSignedIn: true, doMergeBag: true },
+                variables: { email: creds.email, password: creds.password, keepMeSignedIn: true, doMergeBag: true },
                 query: LOGIN_MUTATION,
               },
             ],
@@ -272,7 +337,16 @@ export class AnfAccount {
   // Returns true if it had to sign in again (A&F had dropped the session).
   async ensureSignedIn(): Promise<boolean> {
     if (await this.isSignedIn().catch(() => false)) return false;
-    await this.signIn();
+    try {
+      await this.signIn();
+    } catch (err) {
+      // Running on the Mac's session and signing in here failed (e.g. 403 from a server IP):
+      // say what actually fixes it.
+      if (this.savedSessionAt && !(err instanceof AnfLoginRejectedError) && this.creds) {
+        throw new Error(`the saved session is signed out, and signing in from here failed (${(err as Error).message.split("\n")[0].trim()}) — ${RESYNC_HINT}`);
+      }
+      throw err;
+    }
     if (!(await this.isSignedIn())) throw new Error("signed in, but A&F still reports this session as signed out");
     return true;
   }

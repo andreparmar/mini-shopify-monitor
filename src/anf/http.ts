@@ -81,7 +81,21 @@ class CookieJar {
   clear(): void {
     this.cookies.clear();
   }
+
+  export(): ExportedCookie[] {
+    this.getCookieString(); // drops expired ones
+    return [...this.cookies].map(([name, c]) => [name, c.value, c.expiresAt]);
+  }
+
+  import(list: ExportedCookie[]): void {
+    for (const [name, value, expiresAt] of list) {
+      if (expiresAt === null || expiresAt > Date.now()) this.cookies.set(name, { value, expiresAt });
+    }
+  }
 }
+
+// [name, value, expiresAt ms | null] — a signed-in session carried from one machine to another.
+export type ExportedCookie = [string, string, number | null];
 
 export class AnfClient {
   private jar = new CookieJar();
@@ -108,6 +122,14 @@ export class AnfClient {
   reset(): void {
     this.jar.clear();
     this.impit = this.build();
+  }
+
+  exportCookies(): ExportedCookie[] {
+    return this.jar.export();
+  }
+
+  importCookies(list: ExportedCookie[]): void {
+    this.jar.import(list);
   }
 
   async getPage(url: string): Promise<AnfPage> {

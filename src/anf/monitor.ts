@@ -5,7 +5,7 @@ import { AnfBlockedError, AnfClient } from "./http";
 import { AnfParseError, parsePdp, watchCovers, withGridPosition, type HiddenColorwayLookup } from "./parse";
 import { fetchCollection } from "./stockapi";
 import { searchStoreStock, type AnfStoreStock } from "./stores";
-import { AnfAccount, AnfLoginRejectedError, readAccountCredentials } from "./account";
+import { AnfAccount, AnfLoginRejectedError, decodeSession, readAccountCredentials, readAccountSession, RESYNC_HINT, type AnfSavedSession } from "./account";
 import type { AnfCartOutcome, AnfCartResult, AnfCollection, AnfColorway, AnfConfig, AnfSku, AnfStateMap, AnfWatch } from "./types";
 
 const STATE_NAME = "anf";
@@ -297,21 +297,32 @@ async function startAccount(config: AnfConfig): Promise<{ account: AnfAccount | 
   }
 
   const creds = readAccountCredentials();
-  if (!creds) {
-    const reason = "ANF_EMAIL / ANF_PASSWORD aren't set on the server";
+  const rawSession = readAccountSession();
+  let saved: AnfSavedSession | undefined;
+  if (rawSession) {
+    try {
+      saved = decodeSession(rawSession);
+    } catch (err) {
+      console.error(`[anf][account] ${(err as Error).message} — ignoring it`);
+      await safeHealthAlert("A&F auto-cart: saved session unreadable", `${(err as Error).message}. ${RESYNC_HINT[0].toUpperCase()}${RESYNC_HINT.slice(1)}.`);
+    }
+  }
+  if (!creds && !saved) {
+    const reason = "no A&F session or sign-in on the server";
     console.error(`[anf][account] auto-cart OFF — ${reason}`);
-    await safeHealthAlert("A&F auto-cart is OFF", `${reason}. Set them in cli.py → A&F watches → A&F account → Set email + password (it saves them on Fly).`);
+    await safeHealthAlert("A&F auto-cart is OFF", `${reason}. Fix: cli.py → A&F watches → A&F account → Sign in on this Mac → send to Fly.`);
     return { account: null, reason: () => reason };
   }
 
-  const account = new AnfAccount(creds);
-  // In the background: monitoring starts right away, and a restock that lands mid-sign-in
+  const account = new AnfAccount(creds, saved);
+  const source = saved ? `the session from your Mac (saved ${new Date(saved.savedAt).toISOString().slice(0, 16).replace("T", " ")} UTC)` : "email + password";
+  // In the background: monitoring starts right away, and a restock that lands mid-check
   // simply joins the same attempt (AnfAccount shares one in-flight sign-in).
   void account
     .ensureSignedIn()
-    .then(() =>
+    .then((hadToSignIn) =>
       console.log(
-        `[anf][account] auto-cart on for ${wanted.length} watch(es) — signed in; no more account calls until an item restocks`
+        `[anf][account] auto-cart on for ${wanted.length} watch(es) — signed in (account ${account.userId}) using ${hadToSignIn ? "email + password" : source}; no more account calls until an item restocks`
       )
     )
     .catch(async (err) => {
@@ -321,8 +332,8 @@ async function startAccount(config: AnfConfig): Promise<{ account: AnfAccount | 
         await safeHealthAlert("A&F auto-cart is OFF", `${msg}\nFix it in cli.py → A&F watches → A&F account → Set email + password. (Not retrying, so the account can't get locked.)`);
         return;
       }
-      console.error(`[anf][account] startup sign-in failed: ${msg} — will try again when an item restocks`);
-      await safeHealthAlert("A&F auto-cart couldn't sign in", `Restock alerts still work. It will try signing in again when an item restocks; if that fails too, the alert says so and you add it yourself.\n${msg}`);
+      console.error(`[anf][account] startup check failed: ${msg} — will try again when an item restocks`);
+      await safeHealthAlert("A&F auto-cart isn't signed in", `Restock alerts still work. It tries again when an item restocks; if that fails too, the alert says so and you add it yourself.\n${msg}`);
     });
   return {
     account,
