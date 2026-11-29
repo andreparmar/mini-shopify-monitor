@@ -5,7 +5,7 @@ import { AnfBlockedError, AnfClient } from "./http";
 import { AnfParseError, parsePdp, watchCovers, withGridPosition } from "./parse";
 import { fetchCollectionStock } from "./stockapi";
 import { searchStoreStock, type AnfStoreStock } from "./stores";
-import { AnfAccount, readAccountCredentials } from "./account";
+import { AnfAccount, AnfLoginRejectedError, readAccountCredentials } from "./account";
 import type { AnfCartOutcome, AnfCartResult, AnfCollection, AnfColorway, AnfConfig, AnfSku, AnfStateMap, AnfWatch } from "./types";
 
 const STATE_NAME = "anf";
@@ -296,12 +296,13 @@ export async function autoCart(
   }
 }
 
-// Auto-cart account. Sign-in is LAZY: the server never touches your account until a watched
-// item restocks — then addToBag() checks the session, signs in if needed, and adds. No
-// startup sign-in and no periodic "still signed in?" check, so a quiet day means zero
-// account traffic from the server's datacenter IP. Wrong credentials stop sign-in for good
-// (AnfAccount remembers the rejection, so the account can't get locked); any failure
-// only adds a "Couldn't add" line to the restock alert, which always goes out.
+// Auto-cart account. Signs in ONCE at startup, then leaves the account alone — no
+// periodic "still signed in?" checks — until a watched item restocks. At the restock,
+// addToBag() checks the session (one quick call), signs in again only if A&F dropped it,
+// and adds. A failed startup sign-in isn't retried on a timer; the restock tries again.
+// Wrong credentials stop sign-in for good (AnfAccount remembers the rejection, so the
+// account can't get locked). Any failure only adds a "Couldn't add" line to the restock
+// alert, which always goes out.
 async function startAccount(config: AnfConfig): Promise<{ account: AnfAccount | null; reason: () => string }> {
   const wanted = config.watches.filter((w) => w.autoCart);
   if (wanted.length === 0) {
@@ -318,9 +319,25 @@ async function startAccount(config: AnfConfig): Promise<{ account: AnfAccount | 
   }
 
   const account = new AnfAccount(creds);
-  console.log(
-    `[anf][account] auto-cart on for ${wanted.length} watch(es) — signs in only when an item restocks (no sign-in until then)`
-  );
+  // In the background: monitoring starts right away, and a restock that lands mid-sign-in
+  // simply joins the same attempt (AnfAccount shares one in-flight sign-in).
+  void account
+    .ensureSignedIn()
+    .then(() =>
+      console.log(
+        `[anf][account] auto-cart on for ${wanted.length} watch(es) — signed in; no more account calls until an item restocks`
+      )
+    )
+    .catch(async (err) => {
+      const msg = (err as Error).message;
+      if (err instanceof AnfLoginRejectedError) {
+        console.error(`[anf][account] auto-cart OFF — ${msg}`);
+        await safeHealthAlert("A&F auto-cart is OFF", `${msg}\nFix it in cli.py → A&F watches → A&F account → Set email + password. (Not retrying, so the account can't get locked.)`);
+        return;
+      }
+      console.error(`[anf][account] startup sign-in failed: ${msg} — will try again when an item restocks`);
+      await safeHealthAlert("A&F auto-cart couldn't sign in", `Restock alerts still work. It will try signing in again when an item restocks; if that fails too, the alert says so and you add it yourself.\n${msg}`);
+    });
   return {
     account,
     reason: () => account.rejectedReason ?? "not signed in to your A&F account",

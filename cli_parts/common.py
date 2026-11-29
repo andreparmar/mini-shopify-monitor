@@ -77,7 +77,7 @@ def fly_app():
     path = os.path.join(REPO_ROOT, "fly.toml")
     if not os.path.exists(path):
         return None
-    m = re.search(r'^app\s*=\s*"([^"]+)"', open(path).read(), re.M)
+    m = re.search(r'^app\s*=\s*["\']([^"\']+)["\']', open(path).read(), re.M)
     return m.group(1) if m else None
 
 def fly_secret_names():
