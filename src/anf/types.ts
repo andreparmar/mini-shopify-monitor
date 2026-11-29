@@ -30,6 +30,7 @@ export interface AnfColorway {
   gender: string | null; // "M" | "F" — for the "Men's"/"Women's" title prefix
   // Hidden = present in the SKU list but not shown on the page (A&F hides sold-out colorways).
   hidden: boolean;
+  collectionId?: string; // for the A&F app link (product/collection/<id>/kic/<KIC>)
 }
 
 export interface AnfCollection {

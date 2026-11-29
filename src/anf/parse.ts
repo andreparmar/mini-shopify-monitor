@@ -200,6 +200,7 @@ export function buildCollection(col: any, collectionId: string, pageProductId: s
     imageUrl: anfImageUrl(p.imageSet?.prod?.[0]?.largeMainImageSrc ?? p.imageSet?.model?.[0]?.largeMainImageSrc ?? ""),
     gender: p.gender ?? null,
     hidden: false,
+    collectionId: collectionId || undefined,
   }));
 
   const known = new Set(colorways.map((c) => c.productId));
@@ -217,6 +218,7 @@ export function buildCollection(col: any, collectionId: string, pageProductId: s
       imageUrl: h.imageUrl ?? "",
       gender: h.gender ?? null,
       hidden: true,
+      collectionId: collectionId || undefined,
     });
   }
 

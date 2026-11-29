@@ -6,7 +6,7 @@ import { isChallengePage, normalizeSize, parseCategoryMeta, parsePdp, parseSearc
 import { backoffMs, evaluateStores, evaluateWatch, readStoreLocation } from "./monitor";
 import { Pacer, paceRange } from "./monitor";
 import { buildSnapshotEmbed, dueSlot, zonedClock } from "./stats";
-import { anfTopic, buildAnfDiscordPayload, buildAnfPriceLine, buildAnfRestockMessage, discordWebhookFor } from "../notifier";
+import { anfAppLink, anfTopic, buildAnfDiscordPayload, buildAnfPriceLine, buildAnfRestockMessage, discordWebhookFor } from "../notifier";
 import { parseStoreLocatorResponse } from "./stores";
 import { parseCollectionStockResponse } from "./stockapi";
 import type { AnfSku, AnfStateMap, AnfWatch } from "./types";
@@ -129,7 +129,7 @@ test("restock message (Clean list): sizes, color, price, online, image, link + b
   assert.equal(msg.title, "RESTOCK · Home Alone Crew Sweatshirt");
   assert.equal(msg.message, "L Regular · Black · $85\n\n🛒 Online — 42\n\n#122-6782-01837-906");
   assert.equal(msg.priority, 5);
-  assert.equal(msg.click, colorway.pdpUrl);
+  assert.equal(msg.click, anfAppLink(colorway));
   assert.deepEqual(msg.actions?.map((a) => a.label), ["A&F App", "View Product"]);
   assert.equal(msg.attach, "https://img.abercrombie.com/is/image/anf/KIC_122-6782-01837-906_prod1.jpg?policy=product-large");
   assert.equal(msg.filename, "home-alone-crew-sweatshirt.jpg");
@@ -390,11 +390,11 @@ test("restock alert with auto-cart: bag line first, title says IN YOUR BAG, tap 
   ] };
   const msg = buildAnfRestockMessage(colorway, skus, "RESTOCK", "", undefined, cart);
   assert.match(msg.title, /^🛍️ IN YOUR BAG · RESTOCK · Home Alone/);
-  // Tap = product page, a universal link the A&F app claims (/shop/us/p/*); bag is web-only.
-  assert.equal(msg.click, colorway.pdpUrl);
-  assert.match(new URL(msg.click!).pathname, /^\/shop\/us\/p\//);
+  // Tap = A&F's app link (opens the app on this colorway; web page as the fallback).
+  assert.equal(msg.click, anfAppLink(colorway));
+  assert.match(msg.click!, /^https:\/\/abercrombie\.app\.link\?\$deeplink_path=/);
   assert.deepEqual(msg.actions!.map((a) => a.label), ["A&F App", "View Product"]);
-  assert.equal(msg.actions![0].url, colorway.pdpUrl); // https → opens in the A&F app
+  assert.equal(msg.actions![0].url, anfAppLink(colorway)); // app link → opens in the A&F app
   assert.equal(msg.actions![1].url, colorway.pdpUrl.replace(/^https:/, "http:")); // http → browser
   const body = msg.message.split("\n");
   assert.equal(body[2], `🛍️ Added to your bag — ${skus[0].size} Regular`);
@@ -403,7 +403,7 @@ test("restock alert with auto-cart: bag line first, title says IN YOUR BAG, tap 
   // Nothing carted → normal alert: product first, no "IN YOUR BAG".
   const failed = buildAnfRestockMessage(colorway, skus, "RESTOCK", "", undefined, { outcomes: [], error: "not signed in to your A&F account" });
   assert.doesNotMatch(failed.title, /IN YOUR BAG/);
-  assert.equal(failed.click, colorway.pdpUrl);
+  assert.equal(failed.click, anfAppLink(colorway));
   assert.match(failed.message, /⚠️ Auto-cart didn't run — not signed in to your A&F account\. Add it yourself\./);
 
   // No auto-cart on the watch → message unchanged from before.
@@ -448,7 +448,8 @@ test("API only (no product page): stock + hidden watched colorway from the watch
   assert.equal(msg.attach, watch.imageUrl);
   assert.match(msg.message, /#122-6782-01837-906/);
   assert.match(msg.message, /Black/);
-  assert.equal(msg.click, watch.pdpUrl);
+  assert.equal(msg.click, anfAppLink(ev.colorway!));
+  assert.equal(new URL(msg.click!).searchParams.get("$desktop_url"), watch.pdpUrl);
 });
 
 test("API only: visible colorways get names/photos/item #s from the API's products[]", () => {
@@ -556,4 +557,19 @@ test("saved session: round-trips, drops Fastly cookies, rejects junk, never sign
   const exported = decodeSession(acct.exportSession());
   assert.deepEqual(exported.cookies.map((c) => c[0]).sort(), ["WC_AUTHENTICATION_123", "WC_PERSISTENT"], "Fastly cookie not carried");
   await assert.rejects(() => acct.signIn(), /no password to sign in with — re-sync it from your Mac/);
+});
+
+test("A&F app link has the same shape as the one the app's Share button makes", () => {
+  // From the app (2026-11-29): Classic Essential Tee, collection 672562.
+  const link = anfAppLink({
+    collectionId: "672562", kicId: "KIC_124-5787-00798-900", name: "Classic Essential Tee",
+    pdpUrl: "https://www.abercrombie.com/shop/us/p/classic-essential-tee-61737319?ofp=true",
+    imageUrl: "https://img.abercrombie.com/is/image/anf/KIC_124-5787-00798-900_model1?policy=product-small",
+  });
+  const app = new URL("https://abercrombie.app.link?$deeplink_path=product%2Fcollection%2F672562%2Fkic%2FKIC%5F124%2D5787%2D00798%2D900&$desktop_url=https%3A%2F%2Fwww.abercrombie.com%2Fshop%2Fus%2Fp%2Fclassic%2Dessential%2Dtee%2D61737319%3Fofp%3Dtrue&$og_image_url=https%3A%2F%2Fimg.abercrombie.com%2Fis%2Fimage%2Fanf%2FKIC%5F124%2D5787%2D00798%2D900%5Fmodel1%3Fpolicy%3Dproduct%2Dsmall&$og_title=Classic%20Essential%20Tee");
+  const ours = new URL(link);
+  assert.equal(ours.origin + ours.pathname, app.origin + app.pathname);
+  assert.deepEqual([...ours.searchParams], [...app.searchParams]);
+  // Unknown collection id or KIC → plain product URL (still a universal link into the app).
+  assert.equal(anfAppLink({ collectionId: undefined, kicId: "KIC_1", name: "x", pdpUrl: "https://www.abercrombie.com/shop/us/p/x", imageUrl: "" }), "https://www.abercrombie.com/shop/us/p/x");
 });

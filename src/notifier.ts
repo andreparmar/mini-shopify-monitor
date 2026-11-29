@@ -233,6 +233,22 @@ export function anfCartSucceeded(cart: AnfCartResult | undefined): boolean {
   return !!cart && !cart.error && cart.outcomes.some((o) => o.status !== "failed");
 }
 
+// A&F's own app link (what the app's Share button produces, captured 2026-11-29):
+//   https://abercrombie.app.link?$deeplink_path=product/collection/<id>/kic/<KIC>&$desktop_url=<web page>&…
+// On an iPhone with the app it opens the app straight on that colorway; anywhere else Branch
+// sends it to $desktop_url (the web product page). Falls back to the plain product URL
+// (itself a universal link into the app) when the collection id or KIC is unknown.
+export function anfAppLink(colorway: Pick<AnfColorway, "collectionId" | "kicId" | "pdpUrl" | "imageUrl" | "name">): string {
+  if (!colorway.collectionId || !/^KIC_[\w-]+$/.test(colorway.kicId)) return colorway.pdpUrl;
+  const params: Array<[string, string]> = [
+    ["$deeplink_path", `product/collection/${colorway.collectionId}/kic/${colorway.kicId}`],
+    ["$desktop_url", colorway.pdpUrl],
+  ];
+  if (colorway.imageUrl) params.push(["$og_image_url", colorway.imageUrl]);
+  if (colorway.name) params.push(["$og_title", colorway.name]);
+  return `https://abercrombie.app.link?${params.map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&")}`;
+}
+
 export function buildAnfRestockMessage(
   colorway: AnfColorway,
   skus: AnfSku[],
@@ -295,21 +311,21 @@ export function buildAnfRestockMessage(
   const itemNo = colorway.kicId.replace(/^KIC_/, "");
   if (itemNo) lines.push("", `#${itemNo}`);
 
-  // Tapping opens the product page — on iPhone that's a universal link into the A&F app
-  // (A&F's apple-app-site-association claims /shop/us/p/*). The bag/checkout pages are NOT
-  // claimed by the app, so those buttons always open the browser. The bag is per account,
-  // so an auto-carted item is in the app's bag too (bag icon, one tap from the product).
+  // Tapping opens the A&F app on the product, via the same Branch link the app's own Share
+  // button makes (see anfAppLink). The bag is per account, so an auto-carted item is in
+  // the app's bag too (bag icon, one tap from the product).
+  const appLink = anfAppLink(colorway);
   const msg: Omit<NtfyJsonMessage, "topic"> = {
     title: `${titlePrefix}${inBag ? "🛍️ IN YOUR BAG · " : ""}${event} · ${colorway.name}`,
     message: lines.join("\n"),
     priority: 5,
     tags: ["rotating_light", "shirt"],
-    click: colorway.pdpUrl,
-    // "A&F App" uses the https product link (iPhone opens it in the A&F app). "View Product"
+    click: appLink,
+    // "A&F App" uses the app link. "View Product"
     // uses the http form: universal links never fire on http, so iOS opens the browser, and
     // A&F 301-redirects it to the https page inside the browser (verified 2026-11-29).
     actions: [
-      { action: "view", label: "A&F App", url: colorway.pdpUrl },
+      { action: "view", label: "A&F App", url: appLink },
       { action: "view", label: "View Product", url: colorway.pdpUrl.replace(/^https:/, "http:") },
     ],
   };
