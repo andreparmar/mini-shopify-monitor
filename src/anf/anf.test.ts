@@ -275,7 +275,8 @@ test("Discord embed follows the owner's template: author, linked title, thumbnai
   assert.equal(p.username, "Abercrombie & Fitch");
   assert.equal(e.author.name, "www.abercrombie.com");
   assert.equal(e.title, "Men's Home Alone Crew Sweatshirt");
-  assert.equal(e.url, colorway.pdpUrl);
+  assert.equal(e.url, anfAppLink(colorway)); // opens the app on phones; Branch sends desktop to the web page
+  assert.deepEqual(p.allowed_mentions, { parse: [] });
   assert.equal(e.thumbnail.url, colorway.imageUrl);
   assert.equal(e.description, "RESTOCK · Black · $85");
   assert.deepEqual(e.fields.map((f: any) => f.name), ["Online Stock", "Instore Stock", "Sizes in Stock"]);
@@ -667,4 +668,90 @@ test("combined check: one request for many watches; a bad item only affects itse
   assert.match(res.get("errored")!.err!.message, /boom/);
   // No data at all → the whole combined check failed (each watch then checks on its own).
   assert.throws(() => parseBatchResponse({ errors: [{ message: "nope" }] }, items), /no data: nope/);
+});
+
+import { DiscordWebhookGoneError, postDiscord } from "../notifier";
+import { telLink } from "./stores";
+import { Health } from "./monitor";
+import { summarize, type JournalEntry } from "./journal";
+
+async function withFetch(responses: Array<() => Response>, fn: (calls: () => number) => Promise<void>) {
+  const real = globalThis.fetch;
+  let n = 0;
+  globalThis.fetch = (async () => responses[Math.min(n++, responses.length - 1)]()) as typeof fetch;
+  try {
+    await fn(() => n);
+  } finally {
+    globalThis.fetch = real;
+  }
+}
+
+test("Discord: a deleted webhook fails at once (no retries); a 429 waits retry_after and succeeds", async () => {
+  await withFetch([() => new Response('{"message":"Unknown Webhook"}', { status: 404 })], async (calls) => {
+    await assert.rejects(() => postDiscord("https://discord.com/api/webhooks/1/x", {}), DiscordWebhookGoneError);
+    assert.equal(calls(), 1, "never retried");
+  });
+  await withFetch([() => new Response('{"retry_after":0.01}', { status: 429 }), () => new Response("{}", { status: 200 })], async (calls) => {
+    await postDiscord("https://discord.com/api/webhooks/1/x", {});
+    assert.equal(calls(), 2);
+  });
+  await withFetch([() => new Response('{"message":"Invalid Form Body"}', { status: 400 })], async (calls) => {
+    await assert.rejects(() => postDiscord("https://discord.com/api/webhooks/1/x", {}), /rejected the message \(400\)/);
+    assert.equal(calls(), 1, "a payload problem is not retried");
+  });
+});
+
+test("in-store alert gets a one-tap Call button for the nearest store that has it", () => {
+  assert.equal(telLink("813-681-8895"), "tel:+18136818895");
+  assert.equal(telLink("1 (813) 681-8895"), "tel:+18136818895");
+  assert.equal(telLink(""), null);
+  assert.equal(telLink("12"), null);
+  const col = parsePdp(fixture("anf-pdp-nyc-taxi.html"));
+  const colorway = col.colorways.find((c) => c.productId === HOME_ALONE)!;
+  const lReg = { ...col.skus.find((s) => s.shortSku === "669193115")!, available: false, inventory: 0 };
+  const stores = [
+    { storeNumber: "11419", name: "The Mall At Millenia", city: "Orlando", state: "FL", distanceMiles: 47.7, phone: "407-000-0000", stock: [{ shortSku: lReg.shortSku, quantity: 2, status: "Available", asOf: "" }] },
+    { storeNumber: "10974", name: "Brandon Exchange", city: "Brandon", state: "FL", distanceMiles: 23.6, phone: "813-681-8895", stock: [{ shortSku: lReg.shortSku, quantity: 1, status: "Available", asOf: "" }] },
+  ];
+  const msg = buildAnfRestockMessage(colorway, [lReg], "IN STORE", "", stores);
+  assert.deepEqual(msg.actions!.map((a) => a.label), ["A&F App", "View Product", "Call Brandon Exchange"]);
+  assert.equal(msg.actions![2].url, "tel:+18136818895", "nearest store with stock");
+  // Online alerts never get a Call button.
+  assert.equal(buildAnfRestockMessage(colorway, [{ ...lReg, available: true, inventory: 3 }], "RESTOCK", "", stores).actions!.length, 2);
+});
+
+test("after a block, checks ease back to full speed instead of snapping back", async () => {
+  const h = new Health("online");
+  assert.equal(h.nextPaceFactor(), 1, "normal pace");
+  process.env.NTFY_TOPIC_ANF = "";
+  await h.failed("u", new (await import("./http")).AnfBlockedError("blocked", 403), { reset() {} } as any).catch(() => {});
+  assert.equal(h.nextPaceFactor(), 3, "×3 right after a block");
+  assert.equal(h.nextPaceFactor(), 3, "a tick with no checks (still paused) doesn't count as recovery");
+  const seen: number[] = [];
+  for (let i = 0; i < 10; i++) {
+    await h.ok("u").catch(() => {});
+    seen.push(h.nextPaceFactor());
+  }
+  assert.ok(seen[0] < 3 && seen[0] > 2, "eases down");
+  assert.equal(seen[seen.length - 1], 1, "back to normal after ~7 clean checks");
+  assert.ok(seen.every((v, i) => i === 0 || v <= seen[i - 1]), "never speeds up abruptly");
+});
+
+test("check journal: report proves continuous coverage, flags gaps and any stock seen", () => {
+  const t0 = Date.UTC(2026, 10, 30, 4, 0, 0);
+  const e: JournalEntry[] = [{ t: t0, k: "start" }];
+  for (let i = 0; i < 100; i++) e.push({ t: t0 + i * 45_000, k: "online", ok: true, ms: 180, via: "batch", s: { "669193115": [0, "Unavailable"] } });
+  const now = t0 + 100 * 45_000;
+  const clean = summarize(e, t0, now);
+  assert.match(clean, /Online checks: 100 succeeded · 0 failed/);
+  assert.match(clean, /669193115: 0 units in every check \(Unavailable\)/);
+  assert.match(clean, /Verdict: ✅ monitoring was continuous/);
+
+  const gappy = summarize(e.filter((x) => !(x.k === "online" && x.t > t0 + 20 * 45_000 && x.t < t0 + 40 * 45_000)), t0, now);
+  assert.match(gappy, /⚠️ 1 gap\(s\) over 3m/);
+  assert.match(gappy, /Verdict: ⚠️ there were gaps/);
+
+  const stocked = [...e, { t: t0 + 50 * 45_000 + 1, k: "online", ok: true, ms: 170, via: "batch", s: { "669193115": [2, "Available"] } } as JournalEntry];
+  assert.match(summarize(stocked, t0, now), /669193115: 🟢 IN STOCK seen — up to 2 units/);
+  assert.match(summarize([], t0, now), /No journal entries/);
 });

@@ -1,9 +1,10 @@
 import { loadState, saveState } from "../state";
-import { discordWebhookFor, postDiscord, sendAnfHealthAlert, sendAnfRestockAlert, type AnfDiscordOptions } from "../notifier";
+import { checkDiscordWebhook, discordWebhookFor, DiscordWebhookGoneError, postDiscord, sendAnfHealthAlert, sendAnfRestockAlert, type AnfDiscordOptions } from "../notifier";
 import { ago, buildSnapshotEmbed, dueSlot, stats, type CheckKind, type WatchStockLine } from "./stats";
 import { AnfBlockedError, AnfClient } from "./http";
 import { AnfParseError, parsePdp, watchCovers, withGridPosition, type HiddenColorwayLookup } from "./parse";
 import { BATCH_MAX, fetchCollection, fetchCollectionsBatch } from "./stockapi";
+import { record as journal } from "./journal";
 import { searchStoreStock, type AnfStoreStock } from "./stores";
 import { AnfAccount, AnfLoginRejectedError, decodeSession, readAccountCredentials, readAccountSession, RESYNC_HINT, type AnfSavedSession } from "./account";
 import type { AnfCartOutcome, AnfCartResult, AnfCollection, AnfColorway, AnfConfig, AnfSku, AnfStateMap, AnfWatch } from "./types";
@@ -12,6 +13,8 @@ const STATE_NAME = "anf";
 const STORE_STATE_NAME = "anf-stores";
 const FAILURES_BEFORE_HEALTH_ALERT = 2; // tell you fast when a check type stops working
 const NON_BLOCK_RETRY_MS = 30_000; // retry spacing after a non-block failure (× failures in a row)
+const RAMP_START = 3; // pace ×3 right after a block…
+const RAMP_DECAY = 0.85; // …easing ×0.85 per clean check (back to normal in ~7)
 const DEFAULT_STORE_INTERVAL_S = 120;
 const STORE_DATA_FRESH_MS = 10 * 60_000; // attach store stock to online alerts if this recent
 const AUTO_CART_TIMEOUT_MS = 25_000; // never hold a restock alert longer than this
@@ -150,6 +153,7 @@ async function safeHealthAlert(title: string, body: string): Promise<void> {
   try {
     await sendAnfHealthAlert(title, body);
     stats.healthPush();
+    journal({ t: Date.now(), k: "health", title });
   } catch (err) {
     console.error(`[anf][ERROR] health alert failed: ${(err as Error).message}`);
   }
@@ -157,11 +161,25 @@ async function safeHealthAlert(title: string, body: string): Promise<void> {
 
 // Tracks consecutive failures + backoff for one endpoint and sends blocked/recovered
 // notices exactly once per outage.
-class Health {
+export class Health {
   private failures = new Map<string, number>();
   private pausedUntil = new Map<string, number>();
+  // Pace multiplier after a block: right after one clears, checks run RAMP_START× slower,
+  // easing back to normal over ~7 clean checks. Snapping straight back to full speed is
+  // what turns one soft block into the next one.
+  private ramp = 1;
+  private blockedThisTick = false;
+  private okThisTick = false;
 
   constructor(private readonly what: string) {}
+
+  // Called once per loop tick; returns the multiplier for the wait before the next tick.
+  nextPaceFactor(): number {
+    if (this.blockedThisTick) this.ramp = RAMP_START;
+    else if (this.okThisTick && this.ramp > 1) this.ramp = this.ramp * RAMP_DECAY < 1.05 ? 1 : this.ramp * RAMP_DECAY;
+    this.blockedThisTick = this.okThisTick = false;
+    return this.ramp;
+  }
 
   paused(key: string): boolean {
     return Date.now() < (this.pausedUntil.get(key) ?? 0);
@@ -171,6 +189,7 @@ class Health {
     const n = (this.failures.get(key) ?? 0) + 1;
     this.failures.set(key, n);
     const blocked = err instanceof AnfBlockedError;
+    if (blocked) this.blockedThisTick = true;
     stats.checkFailed(this.what as CheckKind, blocked);
     // A real block backs off (2→4→8→15 min) so a soft block never becomes an IP ban. A
     // network blip / 5xx / odd reply isn't a block: retry soon (30s, 60s, …) so a passing
@@ -190,6 +209,7 @@ class Health {
   }
 
   async ok(key: string): Promise<void> {
+    this.okThisTick = true;
     stats.checkOk(this.what as CheckKind);
     if ((this.failures.get(key) ?? 0) >= FAILURES_BEFORE_HEALTH_ALERT) {
       await safeHealthAlert(`A&F ${this.what} checks recovered`, `${this.what} checks are working again — alerts resumed.`);
@@ -341,6 +361,28 @@ async function startAccount(config: AnfConfig): Promise<{ account: AnfAccount | 
   };
 }
 
+// ── Discord ──────────────────────────────────────────────────────────────────
+
+// Startup check of every Discord webhook in use (read-only GET — posts nothing), so a
+// deleted or mistyped webhook is caught now, not when a restock alert fails to go out.
+async function verifyDiscordWebhooks(config: AnfConfig): Promise<void> {
+  const labels = new Set([...config.watches.flatMap((w) => w.discord ?? []), ...(config.report?.discord ?? [])]);
+  for (const label of labels) {
+    const hook = discordWebhookFor(label);
+    if (!hook) {
+      console.error(`[anf][discord] DISCORD_WEBHOOK_${label} is not set on the server`);
+      await safeHealthAlert("Discord webhook missing", `DISCORD_WEBHOOK_${label} isn't set on the server, so Discord alerts for it are off. Add it in cli.py. Your phone alerts are unaffected.`);
+      continue;
+    }
+    const r = await checkDiscordWebhook(hook);
+    if (r.ok) console.log(`[anf][discord] ${label} webhook OK ("${r.name}")`);
+    else if (r.gone) {
+      console.error(`[anf][discord] ${label} webhook is gone or invalid (${r.reason})`);
+      await safeHealthAlert("Discord webhook not working", `DISCORD_WEBHOOK_${label}: Discord says it's gone or invalid (${r.reason}) — re-add it in cli.py. Your phone alerts are unaffected.`);
+    } else console.warn(`[anf][discord] couldn't check ${label} webhook right now (${r.reason}) — will find out on the next send`);
+  }
+}
+
 // ── Snapshot reports ─────────────────────────────────────────────────────────
 
 // Twice-daily auto-cart session check (one read-only "am I signed in?" call — never a
@@ -419,9 +461,11 @@ function startSnapshotReports(
     const payload = {
       username: config.discordUsername || "Abercrombie & Fitch",
       ...(config.discordAvatarUrl ? { avatar_url: config.discordAvatarUrl } : {}),
+      allowed_mentions: { parse: [] },
       ...embed,
     };
     let delivered = 0;
+    let gone = 0;
     for (const label of cfg.discord) {
       const hook = discordWebhookFor(label);
       if (!hook) {
@@ -432,8 +476,18 @@ function startSnapshotReports(
         await postDiscord(hook, payload);
         delivered++;
       } catch (err) {
-        console.error(`[anf][report] Discord ${label} failed: ${(err as Error).message} — retrying next minute`);
+        if (err instanceof DiscordWebhookGoneError) {
+          gone++; // permanent — retrying every minute can't fix it (the startup check alerts you)
+          console.error(`[anf][report] Discord ${label}: ${err.message}`);
+        } else {
+          console.error(`[anf][report] Discord ${label} failed: ${(err as Error).message} — retrying next minute`);
+        }
       }
+    }
+    if (delivered === 0 && gone > 0 && gone === cfg.discord.filter((l) => discordWebhookFor(l)).length) {
+      sent.add(pending.key); // every webhook is gone: give up on this snapshot instead of retrying for 30 min
+      pending = null;
+      return;
     }
     if (delivered > 0) {
       console.log(`[anf][report] snapshot ${pending.key} sent to ${delivered} webhook(s)`);
@@ -504,6 +558,7 @@ async function heartbeat(): Promise<void> {
 // ── Runner ───────────────────────────────────────────────────────────────────
 
 export async function runAnf(config: AnfConfig): Promise<void> {
+  journal({ t: Date.now(), k: "start" });
   const client = new AnfClient(); // one browser-like session shared by both loops
   const state = loadState<AnfStateMap>(STATE_NAME);
   const storeState = loadState<Record<string, StoreQtyMap>>(STORE_STATE_NAME);
@@ -542,6 +597,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
   for (const w of config.watches) console.log(`[anf]   • ${describeWatch(w)}`);
 
   const acct = await startAccount(config);
+  void verifyDiscordWebhooks(config);
 
   const byUrl = new Map<string, AnfWatch[]>();
   for (const w of config.watches) byUrl.set(w.pdpUrl, [...(byUrl.get(w.pdpUrl) ?? []), w]);
@@ -582,6 +638,9 @@ export async function runAnf(config: AnfConfig): Promise<void> {
 
       let collection: AnfCollection;
       let cacheNote = "";
+      let via = "api";
+      let checkMs: number | null = null; // set when the combined request answered for this watch
+      const checkStart = Date.now();
       try {
         const meta = pageMeta.get(url); // set only if the product page was ever read
         const collectionId = collectionIdFor(url, watches);
@@ -590,6 +649,8 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         if (b?.col && watches.every((w) => b.col!.skus.some((s) => s.productId === w.productId))) {
           collection = b.col;
           cacheNote = ` (api ${b.ms}ms${batchable.length > 1 ? `, 1 request for ${batchable.length} watches` : ""})`;
+          via = batchable.length > 1 ? "batch" : "api";
+          checkMs = b.ms;
           await apiHealth.ok(url);
         } else {
           if (b?.err) console.warn(`[anf][online] combined reply unusable for ${watches[0].name} (${(b.err as Error).message}) — checking it on its own`);
@@ -608,6 +669,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
               if (retry) console.log(`[anf][online] product page readable again: ${url}`);
               pageRetry.delete(url);
               cacheNote = ` (page${why ? ` — ${why}` : ""}, ${page.ageSec !== null ? `age ${page.ageSec}s, ` : ""}${page.xCache ?? "?"})`;
+              via = "page";
               return col;
             } catch (pageErr) {
               if (pageErr instanceof AnfBlockedError) {
@@ -654,6 +716,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
           }
         }
       } catch (err) {
+        journal({ t: Date.now(), k: "online", ok: false, err: (err as Error).message.split("\n")[0].slice(0, 300), blocked: err instanceof AnfBlockedError });
         await onlineHealth.failed(url, err, client);
         continue;
       }
@@ -661,6 +724,11 @@ export async function runAnf(config: AnfConfig): Promise<void> {
       void heartbeat();
       stats.onlineSource(cacheNote.startsWith(" (api"));
       latest.set(url, collection);
+      {
+        const s: Record<string, [number, string]> = {};
+        for (const sku of collection.skus) if (watches.some((w) => watchCovers(sku, w))) s[sku.shortSku] = [sku.inventory, sku.inventoryStatus];
+        journal({ t: Date.now(), k: "online", ok: true, ms: checkMs ?? Date.now() - checkStart, via, s });
+      }
 
       for (const watch of watches) {
         const ev = evaluateWatch(collection, watch, state);
@@ -696,6 +764,11 @@ export async function runAnf(config: AnfConfig): Promise<void> {
             await sendAnfRestockAlert(
               ev.colorway, ev.newlyAvailable, ev.firstSighting ? "IN STOCK" : "RESTOCK", "", stores, discordFor(config, watch, collection), cart
             );
+            journal({
+              t: Date.now(), k: "alert", kind: ev.firstSighting ? "IN STOCK" : "RESTOCK", name: watch.name,
+              sizes: ev.newlyAvailable.map((s) => `${s.label} (${s.shortSku}) ×${s.inventory}`),
+              ...(cart ? { cart: cart.error ?? cart.outcomes.map((o) => `${o.shortSku} ${o.status}`).join(", ") } : {}),
+            });
           } catch (err) {
             alerted = false;
             console.error(`[anf][ERROR] restock alert failed for ${watch.name}:`, err);
@@ -714,6 +787,37 @@ export async function runAnf(config: AnfConfig): Promise<void> {
       }
     }
     saveState(STATE_NAME, state);
+  };
+
+  // A picked store missing from A&F's reply would otherwise read as "nothing there" forever
+  // (closed, delisted, or outside the radius) — tell you instead of going quiet.
+  const storeMissing = new Map<string, number>(); // storeNumber → checks in a row missing
+  const checkPickedStores = async (watches: AnfWatch[], results: AnfStoreStock[]): Promise<string[]> => {
+    const missingNow: string[] = [];
+    const present = new Set(results.map((r) => r.storeNumber));
+    const picked = new Map<string, string>(); // storeNumber → name
+    for (const w of watches) for (const n of w.stores?.storeNumbers ?? []) picked.set(n, w.stores?.storeNames?.[n] ?? `store #${n}`);
+    for (const [n, name] of picked) {
+      const was = storeMissing.get(n) ?? 0;
+      if (present.has(n)) {
+        if (was >= FAILURES_BEFORE_HEALTH_ALERT) {
+          console.log(`[anf][in-store] ${name} is back in A&F's store list`);
+          await safeHealthAlert("A&F store back", `${name} is back in A&F's store list — in-store alerts for it work again.`);
+        }
+        storeMissing.delete(n);
+        continue;
+      }
+      storeMissing.set(n, was + 1);
+      missingNow.push(name);
+      console.warn(`[anf][in-store] ${name} is missing from A&F's store list (${was + 1}x)`);
+      if (was + 1 === FAILURES_BEFORE_HEALTH_ALERT) {
+        await safeHealthAlert(
+          "A&F store missing",
+          `${name} isn't in A&F's store list anymore (closed, or outside your radius?), so in-store alerts for it can't fire. Check it in cli.py → A&F watches.`
+        );
+      }
+    }
+    return missingNow;
   };
 
   const storeTick = async () => {
@@ -751,10 +855,13 @@ export async function runAnf(config: AnfConfig): Promise<void> {
           watches[0].pdpUrl
         );
       } catch (err) {
+        journal({ t: Date.now(), k: "store", ok: false, err: (err as Error).message.split("\n")[0].slice(0, 300), blocked: err instanceof AnfBlockedError });
         await storeHealth.failed(group, err, client);
         continue;
       }
       await storeHealth.ok(group);
+      const missingStores = await checkPickedStores(watches, results);
+      let storeUnits = 0;
 
       for (const [w, { colorway, skus }] of coveredByWatch) {
         const key = watchKey(w);
@@ -765,6 +872,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         if (ev.newlyInStore.length > 0) {
           try {
             await sendAnfRestockAlert(colorway, ev.newlyInStore, "IN STORE", "", ev.watched, discordFor(config, w, latest.get(w.pdpUrl)));
+            journal({ t: Date.now(), k: "alert", kind: "IN STORE", name: w.name, sizes: ev.newlyInStore.map((s) => `${s.label} (${s.shortSku})`) });
           } catch (err) {
             alerted = false;
             console.error(`[anf][ERROR] in-store alert failed for ${w.name}:`, err);
@@ -774,14 +882,16 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         if (alerted) storeState[key] = ev.current;
 
         const units = Object.values(ev.current).reduce((a, b) => a + b, 0);
+        storeUnits += units;
         console.log(`[anf][${ts}] in-store ${w.name} — ${units} unit(s) across ${ev.watched.length} watched store(s)`);
       }
+      journal({ t: Date.now(), k: "store", ok: true, units: storeUnits, stores: results.length, ...(missingStores.length ? { missing: missingStores } : {}) });
     }
     saveState(STORE_STATE_NAME, storeState);
   };
 
   const lastTickDone = new Map<string, number>();
-  const loop = (tick: () => Promise<void>, range: [number, number], label: string) => {
+  const loop = (tick: () => Promise<void>, range: [number, number], label: string, health: Health) => {
     const pacer = new Pacer(range[0], range[1]);
     const run = async () => {
       try {
@@ -790,16 +900,20 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         console.error(`[anf][ERROR] ${label} tick crashed:`, err);
       }
       lastTickDone.set(label, Date.now());
-      setTimeout(run, pacer.nextMs());
+      const factor = health.nextPaceFactor();
+      const wait = Math.round(pacer.nextMs() * factor);
+      if (factor > 1) console.log(`[anf][${label}] easing back in after a block — next check in ${Math.round(wait / 1000)}s (×${factor.toFixed(1)} pace)`);
+      setTimeout(run, wait);
     };
     return run;
   };
-  startWatchdog(lastTickDone, { online: onlineRange[1], "in-store": storeRange[1] });
+  // Longest legitimate wait = the range max × the post-block slowdown.
+  startWatchdog(lastTickDone, { online: onlineRange[1] * RAMP_START, "in-store": storeRange[1] * RAMP_START });
 
-  await loop(onlineTick, onlineRange, "online")();
+  await loop(onlineTick, onlineRange, "online", onlineHealth)();
   if (storeWatches.length) {
     // Offset the first store check so the two loops don't fire in lockstep.
-    setTimeout(loop(storeTick, storeRange, "in-store"), jitter(15_000, 0.5));
+    setTimeout(loop(storeTick, storeRange, "in-store", storeHealth), jitter(15_000, 0.5));
   }
 
   if (config.report) startSnapshotReports(config, latest, latestStores, onlineRange, storeWatches.length ? storeRange : null, acct.account);

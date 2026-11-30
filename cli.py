@@ -559,6 +559,29 @@ def change_anf_interval(config, key, label, minimum, default):
     save_config(config)
     print(f"  ✓ {label}: random {lo}–{hi}s between checks")
 
+def show_anf_report():
+    """Reads the monitor's check journal on Fly: every check, gap, failure, alert and restart."""
+    window = questionary.select("Report for:", choices=["Last 12 hours", "Last 24 hours", "Last 3 days", "Last 7 days"]).ask()
+    if not window:
+        return
+    hours = {"Last 12 hours": 12, "Last 24 hours": 24, "Last 3 days": 72, "Last 7 days": 168}[window]
+    app = fly_app()
+    if not app:
+        print("  ✗ No fly.toml found — can't tell which Fly app to read.")
+        return
+    print("  Reading the check journal on Fly…")
+    r = subprocess.run(
+        ["fly", "ssh", "console", "-a", app, "-C", f"sh -c 'cd /app && node dist/anf/journal.js {hours}'"],
+        capture_output=True, text=True, cwd=REPO_ROOT,
+    )
+    out = "\n".join(l for l in r.stdout.splitlines() if not l.startswith("Connecting to"))
+    if r.returncode != 0 or not out.strip():
+        print(f"  ✗ Couldn't read it ({(r.stderr or r.stdout).strip()[-300:] or 'no output'}). Logged in? Try: fly auth login")
+        return
+    print()
+    for line in out.splitlines():
+        print(f"  {line}")
+
 def anf_menu(config):
     while True:
         # Re-read from disk every time: never save a stale in-memory copy over edits made
@@ -575,12 +598,14 @@ def anf_menu(config):
 
         action = questionary.select(
             "Action:",
-            choices=["Add watch", "In-store stores for a watch", "Discord webhooks for a watch", "Auto-cart for a watch",
-                     "Remove watch", "Online check speed", "In-store check speed", "Discord name & avatar",
+            choices=["What happened? (monitor report)", "Add watch", "In-store stores for a watch", "Discord webhooks for a watch",
+                     "Auto-cart for a watch", "Remove watch", "Online check speed", "In-store check speed", "Discord name & avatar",
                      "A&F account (auto-cart sign-in)", "← Back"],
         ).ask()
         if not action or action == "← Back":
             break
+        elif action.startswith("What happened"):
+            show_anf_report()
         elif action == "Add watch":
             add_anf_watch(config)
         elif action == "In-store stores for a watch":

@@ -1,7 +1,7 @@
 import { buildPlainCartUrl, buildPrefilledCartUrl } from "./cartLinks";
 import type { CartLinksConfig, CheckoutDetails, VariantState } from "./types";
 import type { AnfCartResult, AnfColorway, AnfSku } from "./anf/types";
-import type { AnfStoreStock } from "./anf/stores";
+import { telLink, type AnfStoreStock } from "./anf/stores";
 import { stats } from "./anf/stats";
 
 const NTFY_TOPIC = process.env.NTFY_TOPIC!;
@@ -287,6 +287,7 @@ export function buildAnfRestockMessage(
     }
   }
 
+  let callStore: AnfStoreStock | undefined; // nearest store that has it — for the "Call" button
   if (stores) {
     const rows = [...stores]
       .sort((a, b) => a.distanceMiles - b.distanceMiles)
@@ -299,6 +300,7 @@ export function buildAnfRestockMessage(
       .filter((r) => r.per.length > 0);
     const total = rows.reduce((a, r) => a + r.per.reduce((b, x) => b + x.qty, 0), 0);
     lines.push(rows.length ? `🏬 In stores — ${total} across ${rows.length}` : "🏬 In stores — none at your stores");
+    callStore = rows.find((r) => telLink(r.st.phone))?.st;
     for (const { st, per } of rows) {
       const miles = `${Math.round(st.distanceMiles)} mi`;
       if (!multi) {
@@ -330,6 +332,10 @@ export function buildAnfRestockMessage(
     actions: [
       { action: "view", label: "A&F App", url: appLink },
       { action: "view", label: "View Product", url: colorway.pdpUrl.replace(/^https:/, "http:") },
+      // In-store: one tap to call the nearest store that has it and ask them to hold it.
+      ...(event === "IN STORE" && callStore
+        ? [{ action: "view" as const, label: `Call ${anfStoreName(callStore).split(",")[0]}`.slice(0, 40), url: telLink(callStore.phone)! }]
+        : []),
     ],
   };
   if (colorway.imageUrl) {
@@ -394,7 +400,7 @@ export function buildAnfDiscordPayload(
     for (const st of [...stores].sort((a, b) => a.distanceMiles - b.distanceMiles)) {
       for (const sku of skus) {
         const qty = st.stock.find((x) => x.shortSku === sku.shortSku)?.quantity ?? 0;
-        if (qty > 0) storeLines.push(`**${anfStoreName(st)}** - ${discordSize(sku)} - ${qty} Available`);
+        if (qty > 0) storeLines.push(`**${anfStoreName(st)}** - ${discordSize(sku)} - ${qty} Available${st.phone ? ` · ${st.phone}` : ""}`);
       }
     }
     fields.push({ name: "Instore Stock", value: clampField(storeLines, "None at your stores"), inline: false });
@@ -406,13 +412,15 @@ export function buildAnfDiscordPayload(
 
   const itemNo = colorway.kicId.replace(/^KIC_/, "");
   return {
-    username: opts.username || "Abercrombie & Fitch",
+    username: (opts.username || "Abercrombie & Fitch").slice(0, 80),
     ...(opts.avatarUrl ? { avatar_url: opts.avatarUrl } : {}),
+    allowed_mentions: { parse: [] }, // nothing in an alert can ever ping @everyone / roles / users
     embeds: [
       {
         author: { name: "www.abercrombie.com" },
-        title: `${prefix}${colorway.name}`,
-        url,
+        title: `${prefix}${colorway.name}`.slice(0, 256),
+        // The app link: opens the A&F app on phones, and Branch sends desktop to the web page.
+        url: anfAppLink(colorway),
         description: `${titlePrefix}${[kind, titleCase(colorway.color), priceShort(skus[0])].filter(Boolean).join(" · ")}`,
         color: KIND_COLOR[kind],
         ...(colorway.imageUrl ? { thumbnail: { url: colorway.imageUrl } } : {}),
@@ -424,53 +432,92 @@ export function buildAnfDiscordPayload(
   };
 }
 
-// Posts to a Discord webhook; waits out 429 rate limits (retry_after) and retries blips.
+// A webhook Discord says is gone or not ours (401/403/404) — retrying can never fix it.
+export class DiscordWebhookGoneError extends Error {}
+
+// Posts to a Discord webhook: waits out 429s (retry_after), retries network blips and 5xx,
+// and gives up at once on a permanent 4xx (deleted webhook, bad payload).
 export async function postDiscord(webhookUrl: string, payload: unknown): Promise<void> {
   const url = `${webhookUrl}${webhookUrl.includes("?") ? "&" : "?"}wait=true`;
   let lastErr: unknown;
   for (let attempt = 0; attempt < 4; attempt++) {
+    let res: Response;
     try {
-      const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload), signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
-      if (res.status === 429) {
-        const body = (await res.json().catch(() => ({}))) as { retry_after?: number };
-        await sleep(Math.min(30_000, Math.ceil((body.retry_after ?? 1) * 1000) + 250));
-        continue;
-      }
-      if (!res.ok) throw new Error(`Discord returned ${res.status}: ${(await res.text()).slice(0, 200)}`);
-      return;
+      res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload), signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
     } catch (err) {
-      lastErr = err;
+      lastErr = err; // network / timeout — worth another try
       await sleep(1500 * (attempt + 1));
+      continue;
     }
+    if (res.ok) return;
+    const text = (await res.text().catch(() => "")).slice(0, 300);
+    if (res.status === 429) {
+      let retryAfter = 1;
+      try {
+        retryAfter = Number((JSON.parse(text) as { retry_after?: number }).retry_after ?? 1) || 1;
+      } catch {
+        // not JSON — wait the default second
+      }
+      await sleep(Math.min(30_000, Math.ceil(retryAfter * 1000) + 250));
+      lastErr = new Error("Discord rate limit (429)");
+      continue;
+    }
+    if (res.status === 401 || res.status === 403 || res.status === 404) {
+      throw new DiscordWebhookGoneError(`Discord says this webhook is gone or invalid (${res.status}) — re-add it in cli.py`);
+    }
+    if (res.status < 500) throw new Error(`Discord rejected the message (${res.status}): ${text}`); // payload problem: retrying won't help
+    lastErr = new Error(`Discord returned ${res.status}: ${text}`);
+    await sleep(1500 * (attempt + 1));
   }
   throw lastErr ?? new Error("Discord send failed");
+}
+
+// Read-only check (a GET on a webhook returns its info and posts nothing). Run at startup
+// so a deleted webhook is caught right away, not when a restock alert fails to go out.
+export async function checkDiscordWebhook(webhookUrl: string): Promise<{ ok: true; name: string } | { ok: false; gone: boolean; reason: string }> {
+  try {
+    const res = await fetch(webhookUrl, { signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
+    if (res.ok) return { ok: true, name: String(((await res.json().catch(() => ({}))) as { name?: string }).name ?? "") };
+    return { ok: false, gone: res.status === 401 || res.status === 403 || res.status === 404, reason: `HTTP ${res.status}` };
+  } catch (err) {
+    return { ok: false, gone: false, reason: (err as Error).message };
+  }
 }
 
 export function discordWebhookFor(label: string, env = process.env): string | undefined {
   return env[`DISCORD_WEBHOOK_${label}`];
 }
 
+const goneWebhookWarned = new Set<string>();
+
 async function sendAnfDiscord(
   colorway: AnfColorway, skus: AnfSku[], kind: AnfAlertKind, stores: AnfStoreStock[] | undefined, d: AnfDiscordOptions, titlePrefix = ""
-) {
+): Promise<void> {
   const payload = buildAnfDiscordPayload(colorway, skus, kind, stores, d, new Date(), titlePrefix);
-  for (const label of d.labels) {
-    const hook = discordWebhookFor(label);
-    if (!hook) {
-      if (!missingWebhookWarned.has(label)) {
-        missingWebhookWarned.add(label);
-        console.error(`[anf][ERROR] DISCORD_WEBHOOK_${label} is not set — Discord alerts for it are skipped`);
+  // Every channel at once — one slow webhook never delays another.
+  await Promise.all(
+    d.labels.map(async (label) => {
+      const hook = discordWebhookFor(label);
+      if (!hook) {
+        if (!missingWebhookWarned.has(label)) {
+          missingWebhookWarned.add(label);
+          console.error(`[anf][ERROR] DISCORD_WEBHOOK_${label} is not set — Discord alerts for it are skipped`);
+        }
+        return;
       }
-      continue;
-    }
-    try {
-      await postDiscord(hook, payload);
-      console.log(`[anf][DISCORD SENT] ${label} — ${colorway.name}`);
-    } catch (err) {
-      // Discord is a secondary channel: log, never block or undo the ntfy alert.
-      console.error(`[anf][ERROR] Discord ${label} failed: ${(err as Error).message}`);
-    }
-  }
+      try {
+        await postDiscord(hook, payload);
+        console.log(`[anf][DISCORD SENT] ${label} — ${colorway.name}`);
+      } catch (err) {
+        // Discord is a secondary channel: log, never block or undo the ntfy alert.
+        console.error(`[anf][ERROR] Discord ${label} failed: ${(err as Error).message}`);
+        if (err instanceof DiscordWebhookGoneError && !goneWebhookWarned.has(label)) {
+          goneWebhookWarned.add(label);
+          await sendAnfHealthAlert("Discord webhook not working", `DISCORD_WEBHOOK_${label}: ${err.message}. Your phone alerts are unaffected.`).catch(() => {});
+        }
+      }
+    })
+  );
 }
 
 export async function sendAnfRestockAlert(
@@ -488,7 +535,11 @@ export async function sendAnfRestockAlert(
   console.log(`[anf][SENT] ${msg.title} — ${skus.map(anfSizeName).join(", ")}`);
   if (discord?.labels.length) {
     const kind: AnfAlertKind = typeof isFirstSighting === "boolean" ? (isFirstSighting ? "IN STOCK" : "RESTOCK") : isFirstSighting;
-    await sendAnfDiscord(colorway, skus, kind, stores, discord, titlePrefix);
+    // In the background: the phone alert is already out, and the next stock check must not
+    // wait on Discord (retries can take a while). Errors are logged inside.
+    void sendAnfDiscord(colorway, skus, kind, stores, discord, titlePrefix).catch((err) =>
+      console.error(`[anf][ERROR] Discord send crashed: ${(err as Error).message}`)
+    );
   }
 }
 

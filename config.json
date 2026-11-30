@@ -5,7 +5,7 @@
     "quantity": 1
   },
   "anf": {
-    "intervalSeconds": 75,
+    "intervalSeconds": 45,
     "watches": [
       {
         "name": "Home Alone Crew Sweatshirt",

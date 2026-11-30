@@ -13,6 +13,7 @@ export interface AnfStoreStock {
   city: string;
   state: string;
   distanceMiles: number;
+  phone?: string | null; // "813-681-8895" — for the alert's "Call" button
   stock: Array<{ shortSku: string; quantity: number; status: string; asOf: string }>;
 }
 
@@ -21,7 +22,15 @@ export interface StoreSearchInput {
   longitude: number;
   shortSkus: string[];
   radiusMiles?: number; // site default 75
-  maxItems?: number; // site default 10
+  maxItems?: number; // default 50 (the site uses 10)
+}
+
+// "813-681-8895" → "tel:+18136818895" (US numbers); null when it isn't a usable number.
+export function telLink(phone: string | null | undefined): string | null {
+  const digits = String(phone ?? "").replace(/\D/g, "");
+  if (digits.length === 10) return `tel:+1${digits}`;
+  if (digits.length === 11 && digits.startsWith("1")) return `tel:+${digits}`;
+  return null;
 }
 
 export function parseStoreLocatorResponse(json: any): AnfStoreStock[] {
@@ -36,6 +45,7 @@ export function parseStoreLocatorResponse(json: any): AnfStoreStock[] {
     city: String(s.address?.city ?? ""),
     state: String(s.address?.state ?? ""),
     distanceMiles: Number(s.distance ?? 0),
+    phone: s.phone ? String(s.phone) : null,
     stock: (s.inventoryAvailability ?? []).map((i: any) => ({
       shortSku: String(i.sku),
       quantity: Number(i.availableQuantity ?? 0),
@@ -59,7 +69,9 @@ export async function searchStoreStock(
         longitude: input.longitude,
         radius: input.radiusMiles ?? 75,
         radiusUOM: "SMI",
-        maxItems: input.maxItems ?? 10,
+        // The site asks for 10, but the reply is "the N nearest", so a bigger radius could
+        // push a picked store off the list. 50 covers any radius (verified accepted live).
+        maxItems: input.maxItems ?? 50,
         shortSku: input.shortSkus,
         brand: "ANF",
         country: "US",
