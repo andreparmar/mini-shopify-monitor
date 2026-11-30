@@ -606,7 +606,8 @@ export async function runAnf(config: AnfConfig): Promise<void> {
     watches.find((w) => w.collectionId)?.collectionId ?? pageMeta.get(url)?.col.collectionId;
 
   const onlineTick = async () => {
-    const ts = new Date().toISOString();
+    const tickStart = Date.now();
+    const ts = new Date(tickStart).toISOString();
 
     // One combined request for every watch (≤ BATCH_MAX collections each), so a check costs
     // one request however many watches there are. Anything that doesn't come back clean
@@ -716,7 +717,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
           }
         }
       } catch (err) {
-        journal({ t: Date.now(), k: "online", ok: false, err: (err as Error).message.split("\n")[0].slice(0, 300), blocked: err instanceof AnfBlockedError });
+        journal({ t: Date.now(), k: "online", tick: tickStart, ok: false, err: (err as Error).message.split("\n")[0].slice(0, 300), blocked: err instanceof AnfBlockedError });
         await onlineHealth.failed(url, err, client);
         continue;
       }
@@ -727,7 +728,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
       {
         const s: Record<string, [number, string]> = {};
         for (const sku of collection.skus) if (watches.some((w) => watchCovers(sku, w))) s[sku.shortSku] = [sku.inventory, sku.inventoryStatus];
-        journal({ t: Date.now(), k: "online", ok: true, ms: checkMs ?? Date.now() - checkStart, via, s });
+        journal({ t: Date.now(), k: "online", tick: tickStart, ok: true, ms: checkMs ?? Date.now() - checkStart, via, s });
       }
 
       for (const watch of watches) {

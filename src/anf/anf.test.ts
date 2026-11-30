@@ -740,10 +740,20 @@ test("after a block, checks ease back to full speed instead of snapping back", a
 test("check journal: report proves continuous coverage, flags gaps and any stock seen", () => {
   const t0 = Date.UTC(2026, 10, 30, 4, 0, 0);
   const e: JournalEntry[] = [{ t: t0, k: "start" }];
-  for (let i = 0; i < 100; i++) e.push({ t: t0 + i * 45_000, k: "online", ok: true, ms: 180, via: "batch", s: { "669193115": [0, "Unavailable"] } });
+  for (let i = 0; i < 100; i++) {
+    // two watches answered by ONE combined request = one check round
+    e.push({ t: t0 + i * 45_000, k: "online", tick: t0 + i * 45_000, ok: true, ms: 180, via: "batch", s: { "669193115": [0, "Unavailable"] } });
+    e.push({ t: t0 + i * 45_000 + 2, k: "online", tick: t0 + i * 45_000, ok: true, ms: 180, via: "batch", s: { "672707332": [0, "Unavailable"] } });
+  }
   const now = t0 + 100 * 45_000;
   const clean = summarize(e, t0, now);
-  assert.match(clean, /Online checks: 100 succeeded · 0 failed/);
+  assert.match(clean, /Online checks: 100 succeeded · 0 with a failure/);
+  assert.match(clean, /672707332: 0 units in every check/);
+  assert.doesNotMatch(clean, /no checks recorded before/);
+  // Window reaching back before the journal began: coverage is scoped, not over-claimed.
+  const early = summarize(e, t0 - 6 * 3_600_000, now);
+  assert.match(early, /ℹ️ no checks recorded before/);
+  assert.match(early, /Verdict: ✅ monitoring was continuous from .* nothing was missed in that time\./);
   assert.match(clean, /669193115: 0 units in every check \(Unavailable\)/);
   assert.match(clean, /Verdict: ✅ monitoring was continuous/);
 

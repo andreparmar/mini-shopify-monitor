@@ -10,8 +10,10 @@ import path from "path";
 
 export type JournalEntry =
   | { t: number; k: "start" }
-  | { t: number; k: "online"; ok: true; ms: number; via: string; s: Record<string, [number, string]> }
-  | { t: number; k: "online"; ok: false; err: string; blocked: boolean }
+  // tick: start time of the check round — one combined request covers several watches,
+  // so entries sharing a tick are ONE check.
+  | { t: number; k: "online"; tick?: number; ok: true; ms: number; via: string; s: Record<string, [number, string]> }
+  | { t: number; k: "online"; tick?: number; ok: false; err: string; blocked: boolean }
   | { t: number; k: "store"; ok: true; units: number; stores: number; missing?: string[] }
   | { t: number; k: "store"; ok: false; err: string; blocked: boolean }
   | { t: number; k: "alert"; kind: string; name: string; sizes: string[]; cart?: string }
@@ -96,8 +98,9 @@ export function summarize(entries: JournalEntry[], sinceMs: number, now = Date.n
   const alerts = entries.filter((e): e is Extract<JournalEntry, { k: "alert" }> => e.k === "alert");
   const health = entries.filter((e): e is Extract<JournalEntry, { k: "health" }> => e.k === "health");
 
-  // Coverage: gaps between successful online checks (incl. window edges once checks exist).
-  const okTimes = [...new Set(okOnline.map((e) => e.t))].sort((a, b) => a - b);
+  // Coverage: gaps between successful check rounds, and from the last one to now.
+  const okTimes = [...new Set(okOnline.map((e) => e.tick ?? e.t))].sort((a, b) => a - b);
+  const failedRounds = new Set(badOnline.map((e) => e.tick ?? e.t)).size;
   const gaps: Array<{ from: number; ms: number }> = [];
   for (let i = 1; i < okTimes.length; i++) gaps.push({ from: okTimes[i - 1], ms: okTimes[i] - okTimes[i - 1] });
   if (okTimes.length) gaps.push({ from: okTimes[okTimes.length - 1], ms: now - okTimes[okTimes.length - 1] });
@@ -121,8 +124,12 @@ export function summarize(entries: JournalEntry[], sinceMs: number, now = Date.n
   }
 
   L.push("");
-  L.push(`Online checks: ${okTimes.length} succeeded · ${badOnline.length} failed (${badOnline.filter((e) => e.blocked).length} blocked)`);
+  L.push(`Online checks: ${okTimes.length} succeeded · ${failedRounds} with a failure (${badOnline.filter((e) => e.blocked).length} blocked)`);
   if (latency.length) L.push(`  response time: typical ${pct(latency, 0.5)}ms · 95% under ${pct(latency, 0.95)}ms · slowest ${latency[latency.length - 1]}ms`);
+  // Records only exist from when this journal began (or the monitor was running): say so,
+  // and scope the verdict to what is actually covered — never claim coverage we can't show.
+  const coveredFrom = okTimes.length && okTimes[0] - sinceMs > gapWarnS * 1000 ? okTimes[0] : null;
+  if (coveredFrom) L.push(`  ℹ️ no checks recorded before ${fmtTime(coveredFrom)} (the journal began then, or the monitor wasn't running)`);
   if (okTimes.length) {
     L.push(`  first ${fmtTime(okTimes[0])} · last ${fmtTime(okTimes[okTimes.length - 1])} · longest gap ${fmtDur(longest.ms)}${longest.ms > gapWarnS * 1000 ? ` (from ${fmtTime(longest.from)})` : ""}`);
   }
@@ -159,7 +166,7 @@ export function summarize(entries: JournalEntry[], sinceMs: number, now = Date.n
     covered
       ? anyStock
         ? "Verdict: monitoring was continuous, and stock WAS seen — see 'Your sizes' and 'Alerts sent'."
-        : `Verdict: ✅ monitoring was continuous (never more than ${fmtDur(longest.ms)} between successful checks) and your sizes never came back in stock — nothing was missed.`
+        : `Verdict: ✅ monitoring was continuous${coveredFrom ? ` from ${fmtTime(coveredFrom)}` : ""} (never more than ${fmtDur(longest.ms)} between successful checks) and your sizes never came back in stock — nothing was missed${coveredFrom ? " in that time" : ""}.`
       : okTimes.length
         ? "Verdict: ⚠️ there were gaps in monitoring (above) — a restock during a gap could have been missed."
         : "Verdict: ⚠️ no successful online checks in this window."
