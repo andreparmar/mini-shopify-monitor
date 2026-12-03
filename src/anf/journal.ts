@@ -9,17 +9,20 @@ import fs from "fs";
 import path from "path";
 
 export type JournalEntry =
-  | { t: number; k: "start" }
+  // watching: sku → "Home Alone Crew Sweatshirt L Regular" — what this run is meant to cover
+  | { t: number; k: "start"; watching?: Record<string, string> }
   // tick: start time of the check round — one combined request covers several watches,
   // so entries sharing a tick are ONE check.
-  | { t: number; k: "online"; tick?: number; ok: true; ms: number; via: string; s: Record<string, [number, string]> }
-  | { t: number; k: "online"; tick?: number; ok: false; err: string; blocked: boolean }
-  | { t: number; k: "store"; ok: true; units: number; stores: number; missing?: string[] }
+  // s: watched sizes A&F returned; unlisted: watched sizes A&F didn't list at all (item off the site)
+  | { t: number; k: "online"; tick?: number; ok: true; ms: number; via: string; s: Record<string, [number, string]>; unlisted?: string[] }
+  | { t: number; k: "online"; tick?: number; ok: false; err: string; blocked: boolean; skus?: string[] }
+  | { t: number; k: "store"; ok: true; units: number; stores: number; missing?: string[]; skus?: string[] }
   | { t: number; k: "store"; ok: false; err: string; blocked: boolean }
   | { t: number; k: "alert"; kind: string; name: string; sizes: string[]; cart?: string }
   | { t: number; k: "health"; title: string };
 
 export const KEEP_DAYS = 14;
+const STORE_GAP_WARN_MS = 15 * 60_000; // in-store checks run every ~2–4 min
 
 function journalDir(): string {
   return path.join(process.cwd(), "data", "journal");
@@ -101,56 +104,104 @@ export function summarize(entries: JournalEntry[], sinceMs: number, now = Date.n
   // Coverage: gaps between successful check rounds, and from the last one to now.
   const okTimes = [...new Set(okOnline.map((e) => e.tick ?? e.t))].sort((a, b) => a - b);
   const failedRounds = new Set(badOnline.map((e) => e.tick ?? e.t)).size;
-  const gaps: Array<{ from: number; ms: number }> = [];
-  for (let i = 1; i < okTimes.length; i++) gaps.push({ from: okTimes[i - 1], ms: okTimes[i] - okTimes[i - 1] });
-  if (okTimes.length) gaps.push({ from: okTimes[okTimes.length - 1], ms: now - okTimes[okTimes.length - 1] });
-  const longest = gaps.reduce((a, g) => (g.ms > a.ms ? g : a), { from: 0, ms: 0 });
-  const bigGaps = gaps.filter((g) => g.ms > gapWarnS * 1000);
   const latency = okOnline.map((e) => e.ms).sort((a, b) => a - b);
 
-  // Stock seen for watched sizes.
-  const seen = new Map<string, { max: number; firstIn?: number; lastIn?: number; statuses: Set<string> }>();
+  // Per size — coverage is judged for EVERY watched size, so one healthy watch can never
+  // hide another that wasn't being checked.
+  const lastStart = [...starts].reverse().find((e) => e.watching && Object.keys(e.watching).length);
+  const names: Record<string, string> = Object.assign({}, ...starts.map((e) => e.watching ?? {}));
+  type SkuInfo = { checks: number[]; max: number; firstIn?: number; lastIn?: number; statuses: Set<string>; unlistedFrom?: number; failures: number };
+  const info = new Map<string, SkuInfo>();
+  const get = (sku: string) => {
+    let r = info.get(sku);
+    if (!r) info.set(sku, (r = { checks: [], max: 0, statuses: new Set<string>(), failures: 0 }));
+    return r;
+  };
   for (const e of okOnline) {
+    const tick = e.tick ?? e.t;
     for (const [sku, [inv, status]] of Object.entries(e.s)) {
-      const r = seen.get(sku) ?? { max: 0, statuses: new Set<string>() };
+      const r = get(sku);
+      r.checks.push(tick);
       r.max = Math.max(r.max, inv);
       r.statuses.add(status);
+      r.unlistedFrom = undefined; // listed again
       if (inv > 0) {
         r.firstIn ??= e.t;
         r.lastIn = e.t;
       }
-      seen.set(sku, r);
     }
+    for (const sku of e.unlisted ?? []) {
+      const r = get(sku);
+      r.checks.push(tick); // checked, and A&F didn't list it
+      r.unlistedFrom ??= tick;
+    }
+  }
+  for (const e of badOnline) for (const sku of e.skus ?? []) get(sku).failures++;
+  // Sizes this run is meant to watch (from the latest start); fall back to every size seen.
+  const watched = lastStart?.watching ? Object.keys(lastStart.watching) : [...info.keys()];
+  for (const sku of watched) get(sku);
+
+  const skuGaps = new Map<string, { longest: number; from: number; big: Array<{ from: number; ms: number }> }>();
+  for (const sku of watched) {
+    const ticks = [...new Set(info.get(sku)!.checks)].sort((x, y) => x - y);
+    const g: Array<{ from: number; ms: number }> = [];
+    for (let i = 1; i < ticks.length; i++) g.push({ from: ticks[i - 1], ms: ticks[i] - ticks[i - 1] });
+    if (ticks.length) g.push({ from: ticks[ticks.length - 1], ms: now - ticks[ticks.length - 1] });
+    else g.push({ from: Math.max(sinceMs, okTimes[0] ?? sinceMs), ms: now - Math.max(sinceMs, okTimes[0] ?? sinceMs) });
+    const top = g.reduce((x, y) => (y.ms > x.ms ? y : x), { from: 0, ms: 0 });
+    skuGaps.set(sku, { longest: top.ms, from: top.from, big: g.filter((x) => x.ms > gapWarnS * 1000) });
   }
 
   L.push("");
-  L.push(`Online checks: ${okTimes.length} succeeded · ${failedRounds} with a failure (${badOnline.filter((e) => e.blocked).length} blocked)`);
+  L.push(`Check rounds: ${okTimes.length} succeeded · ${failedRounds} with a failure (${badOnline.filter((e) => e.blocked).length} blocked)`);
   if (latency.length) L.push(`  response time: typical ${pct(latency, 0.5)}ms · 95% under ${pct(latency, 0.95)}ms · slowest ${latency[latency.length - 1]}ms`);
   // Records only exist from when this journal began (or the monitor was running): say so,
   // and scope the verdict to what is actually covered — never claim coverage we can't show.
   const coveredFrom = okTimes.length && okTimes[0] - sinceMs > gapWarnS * 1000 ? okTimes[0] : null;
   if (coveredFrom) L.push(`  ℹ️ no checks recorded before ${fmtTime(coveredFrom)} (the journal began then, or the monitor wasn't running)`);
-  if (okTimes.length) {
-    L.push(`  first ${fmtTime(okTimes[0])} · last ${fmtTime(okTimes[okTimes.length - 1])} · longest gap ${fmtDur(longest.ms)}${longest.ms > gapWarnS * 1000 ? ` (from ${fmtTime(longest.from)})` : ""}`);
-  }
-  if (bigGaps.length) L.push(`  ⚠️ ${bigGaps.length} gap(s) over ${fmtDur(gapWarnS * 1000)} without a successful check: ${bigGaps.slice(0, 5).map((g) => `${fmtTime(g.from)} (${fmtDur(g.ms)})`).join(", ")}`);
   for (const e of badOnline.slice(-3)) L.push(`  recent failure ${fmtTime(e.t)}: ${e.err.slice(0, 120)}`);
 
   L.push("");
-  L.push("Your sizes:");
-  for (const [sku, r] of seen) {
+  L.push("Each watched size:");
+  for (const sku of watched) {
+    const r = info.get(sku)!;
+    const gp = skuGaps.get(sku)!;
+    const label = names[sku] ? `${names[sku]} (${sku})` : sku;
+    L.push(`  ${label}`);
     L.push(
       r.max > 0
-        ? `  ${sku}: 🟢 IN STOCK seen — up to ${r.max} units, ${fmtTime(r.firstIn!)} → ${fmtTime(r.lastIn!)}`
-        : `  ${sku}: 0 units in every check (${[...r.statuses].join("/")})`
+        ? `    🟢 IN STOCK seen — up to ${r.max} units, ${fmtTime(r.firstIn!)} → ${fmtTime(r.lastIn!)}`
+        : r.statuses.size
+          ? `    0 units in every check (${[...r.statuses].join("/")})`
+          : "    no stock reading in this window"
+    );
+    if (r.unlistedFrom) L.push(`    ⓘ not listed on A&F since ${fmtTime(r.unlistedFrom)} — still checked every round`);
+    L.push(
+      gp.big.length
+        ? `    ⚠️ NOT checked for ${fmtDur(gp.longest)} (from ${fmtTime(gp.from)})${r.failures ? ` — ${r.failures} failed check(s)` : ""}`
+        : `    checked ${new Set(r.checks).size} times · never more than ${fmtDur(gp.longest)} apart`
     );
   }
 
+  const storeGappy: string[] = [];
   if (stores.length) {
     const missing = new Set(okStores.flatMap((e) => e.missing ?? []));
     L.push("");
     L.push(`In-store checks: ${okStores.length} succeeded · ${stores.length - okStores.length} failed · most units seen ${Math.max(0, ...okStores.map((e) => e.units))}`);
     if (missing.size) L.push(`  ⚠️ store(s) missing from A&F's list at times: ${[...missing].join(", ")}`);
+    // Per size where recorded (older entries didn't list sizes: they count for every in-store size).
+    const storeSkus = [...new Set(okStores.flatMap((e) => e.skus ?? []))];
+    const buckets = storeSkus.length ? storeSkus : ["every in-store size"];
+    for (const sku of buckets) {
+      const ticks = okStores.filter((e) => !e.skus || sku === "every in-store size" || e.skus.includes(sku)).map((e) => e.t).sort((x, y) => x - y);
+      let worst = { from: 0, ms: 0 };
+      for (let i = 1; i < ticks.length; i++) if (ticks[i] - ticks[i - 1] > worst.ms) worst = { from: ticks[i - 1], ms: ticks[i] - ticks[i - 1] };
+      if (ticks.length && now - ticks[ticks.length - 1] > worst.ms) worst = { from: ticks[ticks.length - 1], ms: now - ticks[ticks.length - 1] };
+      if (worst.ms > STORE_GAP_WARN_MS) {
+        storeGappy.push(names[sku] ?? sku);
+        L.push(`  ⚠️ ${names[sku] ?? sku}: no in-store check for ${fmtDur(worst.ms)} (from ${fmtTime(worst.from)})`);
+      }
+    }
   }
 
   L.push("");
@@ -160,16 +211,16 @@ export function summarize(entries: JournalEntry[], sinceMs: number, now = Date.n
   if (starts.length) L.push(`Restarts: ${starts.length} (${starts.map((s) => fmtTime(s.t)).join(", ")})`);
 
   L.push("");
-  const anyStock = [...seen.values()].some((r) => r.max > 0);
-  const covered = okTimes.length > 0 && !bigGaps.length;
+  const anyStock = watched.some((sku) => info.get(sku)!.max > 0);
+  const gappy = watched.filter((sku) => skuGaps.get(sku)!.big.length);
   L.push(
-    covered
-      ? anyStock
-        ? "Verdict: monitoring was continuous, and stock WAS seen — see 'Your sizes' and 'Alerts sent'."
-        : `Verdict: ✅ monitoring was continuous${coveredFrom ? ` from ${fmtTime(coveredFrom)}` : ""} (never more than ${fmtDur(longest.ms)} between successful checks) and your sizes never came back in stock — nothing was missed${coveredFrom ? " in that time" : ""}.`
-      : okTimes.length
-        ? "Verdict: ⚠️ there were gaps in monitoring (above) — a restock during a gap could have been missed."
-        : "Verdict: ⚠️ no successful online checks in this window."
+    !okTimes.length
+      ? "Verdict: ⚠️ no successful online checks in this window."
+      : gappy.length || storeGappy.length
+        ? `Verdict: ⚠️ gaps in checking (above): ${[...gappy.map((sku) => `${names[sku] ?? sku} online`), ...storeGappy.map((n) => `${n} in-store`)].join(", ")} — a restock during a gap could have been missed.`
+        : anyStock
+          ? "Verdict: every watched size was checked continuously, and stock WAS seen — see above and 'Alerts sent'."
+          : `Verdict: ✅ every watched size was checked continuously${coveredFrom ? ` from ${fmtTime(coveredFrom)}` : ""} and none came back in stock — nothing was missed${coveredFrom ? " in that time" : ""}.`
   );
   return L.join("\n");
 }

@@ -737,31 +737,71 @@ test("after a block, checks ease back to full speed instead of snapping back", a
   assert.ok(seen.every((v, i) => i === 0 || v <= seen[i - 1]), "never speeds up abruptly");
 });
 
-test("check journal: report proves continuous coverage, flags gaps and any stock seen", () => {
+test("check journal: coverage is judged per watched size; a delisted item still counts as checked", () => {
   const t0 = Date.UTC(2026, 10, 30, 4, 0, 0);
-  const e: JournalEntry[] = [{ t: t0, k: "start" }];
-  for (let i = 0; i < 100; i++) {
-    // two watches answered by ONE combined request = one check round
-    e.push({ t: t0 + i * 45_000, k: "online", tick: t0 + i * 45_000, ok: true, ms: 180, via: "batch", s: { "669193115": [0, "Unavailable"] } });
-    e.push({ t: t0 + i * 45_000 + 2, k: "online", tick: t0 + i * 45_000, ok: true, ms: 180, via: "batch", s: { "672707332": [0, "Unavailable"] } });
-  }
+  const HA = "669193115", PAT = "672707332";
+  const start: JournalEntry = { t: t0, k: "start", watching: { [HA]: "Home Alone Crew Sweatshirt L Regular", [PAT]: "New England Patriots Muscle Tank L Regular" } };
+  const round = (i: number, ha: "ok" | "unlisted" | "fail"): JournalEntry[] => {
+    const tick = t0 + i * 45_000;
+    const out: JournalEntry[] = [{ t: tick + 1, k: "online", tick, ok: true, ms: 90, via: "batch", s: { [PAT]: [0, "Unavailable"] } }];
+    if (ha === "ok") out.push({ t: tick + 2, k: "online", tick, ok: true, ms: 90, via: "batch", s: { [HA]: [0, "Unavailable"] } });
+    if (ha === "unlisted") out.push({ t: tick + 2, k: "online", tick, ok: true, ms: 90, via: "batch", s: {}, unlisted: [HA] });
+    if (ha === "fail") out.push({ t: tick + 2, k: "online", tick, ok: false, err: "boom", blocked: false, skus: [HA] });
+    return out;
+  };
   const now = t0 + 100 * 45_000;
-  const clean = summarize(e, t0, now);
-  assert.match(clean, /Online checks: 100 succeeded · 0 with a failure/);
-  assert.match(clean, /672707332: 0 units in every check/);
-  assert.doesNotMatch(clean, /no checks recorded before/);
+
+  const clean = summarize([start, ...Array.from({ length: 100 }, (_, i) => round(i, "ok")).flat()], t0, now);
+  assert.match(clean, /Check rounds: 100 succeeded · 0 with a failure/);
+  assert.match(clean, /Home Alone Crew Sweatshirt L Regular \(669193115\)\n    0 units in every check \(Unavailable\)\n    checked 100 times/);
+  assert.match(clean, /Verdict: ✅ every watched size was checked continuously/);
+
+  // THE bug this fixes: Home Alone failing for an hour while Patriots is fine must NOT read as continuous.
+  const halfFailing = summarize([start, ...Array.from({ length: 100 }, (_, i) => round(i, i < 20 ? "ok" : "fail")).flat()], t0, now);
+  assert.match(halfFailing, /Home Alone[^\n]*\n[^\n]*\n    ⚠️ NOT checked for 1\.0h .* — 80 failed check\(s\)/);
+  assert.match(halfFailing, /New England Patriots[^\n]*\n[^\n]*\n    checked 100 times/);
+  assert.match(halfFailing, /Verdict: ⚠️ gaps in checking \(above\): Home Alone Crew Sweatshirt L Regular online —/);
+
+  // Taken off the site: still checked every round → continuous, with a clear note.
+  const delisted = summarize([start, ...Array.from({ length: 100 }, (_, i) => round(i, i < 20 ? "ok" : "unlisted")).flat()], t0, now);
+  assert.match(delisted, /ⓘ not listed on A&F since .* — still checked every round/);
+  assert.match(delisted, /Verdict: ✅ every watched size was checked continuously/);
+
   // Window reaching back before the journal began: coverage is scoped, not over-claimed.
-  const early = summarize(e, t0 - 6 * 3_600_000, now);
+  const early = summarize([start, ...Array.from({ length: 100 }, (_, i) => round(i, "ok")).flat()], t0 - 6 * 3_600_000, now);
   assert.match(early, /ℹ️ no checks recorded before/);
-  assert.match(early, /Verdict: ✅ monitoring was continuous from .* nothing was missed in that time\./);
-  assert.match(clean, /669193115: 0 units in every check \(Unavailable\)/);
-  assert.match(clean, /Verdict: ✅ monitoring was continuous/);
+  assert.match(early, /nothing was missed in that time\./);
 
-  const gappy = summarize(e.filter((x) => !(x.k === "online" && x.t > t0 + 20 * 45_000 && x.t < t0 + 40 * 45_000)), t0, now);
-  assert.match(gappy, /⚠️ 1 gap\(s\) over 3m/);
-  assert.match(gappy, /Verdict: ⚠️ there were gaps/);
-
-  const stocked = [...e, { t: t0 + 50 * 45_000 + 1, k: "online", ok: true, ms: 170, via: "batch", s: { "669193115": [2, "Available"] } } as JournalEntry];
-  assert.match(summarize(stocked, t0, now), /669193115: 🟢 IN STOCK seen — up to 2 units/);
+  const stocked = summarize([start, ...Array.from({ length: 100 }, (_, i) => round(i, "ok")).flat(), { t: t0 + 50 * 45_000 + 5, k: "online", tick: t0 + 50 * 45_000, ok: true, ms: 90, via: "batch", s: { [PAT]: [2, "Available"] } }], t0, now);
+  assert.match(stocked, /🟢 IN STOCK seen — up to 2 units/);
   assert.match(summarize([], t0, now), /No journal entries/);
+
+  // In-store checks that stop are flagged too (they run every ~2–4 min).
+  const storeRounds = (until: number): JournalEntry[] => Array.from({ length: until }, (_, i) => ({ t: t0 + i * 180_000, k: "store", ok: true, units: 0, stores: 5, skus: [HA] }) as JournalEntry);
+  assert.doesNotMatch(summarize([start, ...Array.from({ length: 100 }, (_, i) => round(i, "ok")).flat(), ...storeRounds(25)], t0, now), /no in-store check/);
+  const storeStopped = summarize([start, ...Array.from({ length: 100 }, (_, i) => round(i, "ok")).flat(), ...storeRounds(5)], t0, now);
+  assert.match(storeStopped, /⚠️ Home Alone Crew Sweatshirt L Regular: no in-store check for 1\.1h/);
+  assert.match(storeStopped, /Verdict: ⚠️ gaps in checking \(above\): Home Alone Crew Sweatshirt L Regular in-store/);
+});
+
+import { colorwayFromWatch, skusFromWatch } from "./monitor";
+
+test("in-store keeps working from a watch's saved sizes when A&F has no online data for it", () => {
+  const w: AnfWatch = { ...homeAloneLargeRegular, shortSkus: ["669193115"], sizeLabels: ["L Regular"], collectionId: "718691", kicId: "KIC_122-6782-01837-906", color: "Black" };
+  const [sku] = skusFromWatch(w);
+  assert.equal(sku.shortSku, "669193115");
+  assert.equal(sku.size, "L");
+  assert.equal(sku.length, "Regular");
+  assert.equal(sku.label, "L X Regular");
+  assert.equal(sku.available, false);
+  const cw = colorwayFromWatch(w);
+  assert.equal(cw.name, "Home Alone Crew Sweatshirt");
+  assert.equal(cw.collectionId, "718691");
+  // A store reporting the saved size builds a normal IN STORE alert.
+  const stores = [{ storeNumber: "10974", name: "Brandon Exchange", city: "Brandon", state: "FL", distanceMiles: 23.6, phone: "813-681-8895", stock: [{ shortSku: "669193115", quantity: 1, status: "Available", asOf: "" }] }];
+  const ev = evaluateStores(stores, { ...w, stores: { radiusMiles: 55, storeNumbers: ["10974"] } }, [sku], {});
+  assert.deepEqual(ev.newlyInStore.map((s) => s.shortSku), ["669193115"]);
+  const msg = buildAnfRestockMessage(cw, ev.newlyInStore, "IN STORE", "", ev.watched);
+  assert.match(msg.message, /Brandon Exchange — 1/);
+  assert.equal(msg.actions![2].url, "tel:+18136818895");
 });

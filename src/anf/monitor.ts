@@ -2,7 +2,7 @@ import { loadState, saveState } from "../state";
 import { checkDiscordWebhook, discordWebhookFor, DiscordWebhookGoneError, postDiscord, sendAnfHealthAlert, sendAnfRestockAlert, type AnfDiscordOptions } from "../notifier";
 import { ago, buildSnapshotEmbed, dueSlot, stats, type CheckKind, type WatchStockLine } from "./stats";
 import { AnfBlockedError, AnfClient } from "./http";
-import { AnfParseError, parsePdp, watchCovers, withGridPosition, type HiddenColorwayLookup } from "./parse";
+import { parsePdp, watchCovers, withGridPosition, type HiddenColorwayLookup } from "./parse";
 import { BATCH_MAX, fetchCollection, fetchCollectionsBatch } from "./stockapi";
 import { record as journal } from "./journal";
 import { searchStoreStock, type AnfStoreStock } from "./stores";
@@ -185,7 +185,7 @@ export class Health {
     return Date.now() < (this.pausedUntil.get(key) ?? 0);
   }
 
-  async failed(key: string, err: unknown, client: AnfClient): Promise<void> {
+  async failed(key: string, err: unknown, client: AnfClient, label = key): Promise<void> {
     const n = (this.failures.get(key) ?? 0) + 1;
     this.failures.set(key, n);
     const blocked = err instanceof AnfBlockedError;
@@ -197,13 +197,13 @@ export class Health {
     const wait = blocked ? backoffMs(n, (err as AnfBlockedError).retryAfterSec) : Math.min(backoffMs(n, null), jitter(NON_BLOCK_RETRY_MS * n));
     this.pausedUntil.set(key, Date.now() + wait);
     console.error(
-      `[anf][${this.what}] ${blocked ? "BLOCKED" : "FAILED"} (${n}x) ${key}: ${(err as Error).message} — pausing ${Math.round(wait / 1000)}s`
+      `[anf][${this.what}] ${blocked ? "BLOCKED" : "FAILED"} (${n}x) ${label}: ${(err as Error).message} — pausing ${Math.round(wait / 1000)}s`
     );
     if (blocked) client.reset(); // don't keep riding a burned session
     if (n === FAILURES_BEFORE_HEALTH_ALERT) {
       await safeHealthAlert(
-        `A&F ${this.what} checks failing`,
-        `${n} ${this.what} checks in a row failed — those alerts are paused until it recovers.\n${(err as Error).message}`
+        `A&F ${this.what} checks failing — ${label}`,
+        `${n} ${this.what} checks in a row failed for ${label} — its alerts are paused until it recovers.\n${(err as Error).message}`
       );
     }
   }
@@ -508,6 +508,27 @@ export function replyProof(watched: AnfSku[], collection: AnfCollection): string
   return `A&F says ${raw} · collection: ${collection.skus.length} sizes, ${units.toLocaleString("en-US")} units`;
 }
 
+// The sizes saved on a watch (shortSkus + "L Regular"-style labels from the CLI), as SKUs
+// with unknown stock — enough to ask stores about them and to label an alert.
+export function skusFromWatch(w: AnfWatch): AnfSku[] {
+  return (w.shortSkus ?? []).map((shortSku, i) => {
+    const label = w.sizeLabels?.[i] ?? "";
+    const [size, ...rest] = label.split(" ");
+    return {
+      shortSku, productId: w.productId, size: size || "", length: rest.length ? rest.join(" ") : null,
+      label: label.replace(" ", " X "), inventory: 0, inventoryStatus: "", available: false, orderNote: null,
+      price: "", originalPrice: null, memberPrice: null, memberLabel: null,
+    };
+  });
+}
+
+export function colorwayFromWatch(w: AnfWatch): AnfColorway {
+  return {
+    productId: w.productId, name: w.name, color: w.color ?? "", kicId: w.kicId ?? "", storeItemNumber: null, webItemNumber: null,
+    pdpUrl: w.pdpUrl, imageUrl: w.imageUrl ?? "", gender: null, hidden: true, collectionId: w.collectionId,
+  };
+}
+
 // ── Self-healing + outside watchdog ──────────────────────────────────────────
 
 // A check loop that stops completing ticks (something awaited forever) would mean silent
@@ -558,13 +579,16 @@ async function heartbeat(): Promise<void> {
 // ── Runner ───────────────────────────────────────────────────────────────────
 
 export async function runAnf(config: AnfConfig): Promise<void> {
-  journal({ t: Date.now(), k: "start" });
+  journal({
+    t: Date.now(), k: "start",
+    watching: Object.fromEntries(config.watches.flatMap((w) => (w.shortSkus ?? []).map((sku, i) => [sku, `${w.name} ${w.sizeLabels?.[i] ?? ""}`.trim()]))),
+  });
   const client = new AnfClient(); // one browser-like session shared by both loops
   const state = loadState<AnfStateMap>(STATE_NAME);
   const storeState = loadState<Record<string, StoreQtyMap>>(STORE_STATE_NAME);
   const onlineHealth = new Health("online");
   const storeHealth = new Health("in-store");
-  const missing = new Map<string, number>();
+  const unlistedSince = new Map<string, number>(); // watch key → when A&F stopped listing it
 
   // Product-page metadata (names, photos, hidden colorways) per URL, refreshed every 30 min.
   const pageMeta = new Map<string, { col: AnfCollection; at: number }>();
@@ -647,7 +671,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         const collectionId = collectionIdFor(url, watches);
         const b = batched.get(url);
         if (b?.err instanceof AnfBlockedError) throw b.err;
-        if (b?.col && watches.every((w) => b.col!.skus.some((s) => s.productId === w.productId))) {
+        if (b?.col) {
           collection = b.col;
           cacheNote = ` (api ${b.ms}ms${batchable.length > 1 ? `, 1 request for ${batchable.length} watches` : ""})`;
           via = batchable.length > 1 ? "batch" : "api";
@@ -699,9 +723,6 @@ export async function runAnf(config: AnfConfig): Promise<void> {
                 await sleep(jitter(3000));
                 return readApi();
               });
-              if (!watches.every((w) => collection.skus.some((s) => s.productId === w.productId))) {
-                throw new AnfParseError("a watched colorway is missing from the API reply — double-checking on the page");
-              }
               cacheNote = ` (api ${Date.now() - t0}ms)`;
               await apiHealth.ok(url);
             } catch (apiErr) {
@@ -717,8 +738,11 @@ export async function runAnf(config: AnfConfig): Promise<void> {
           }
         }
       } catch (err) {
-        journal({ t: Date.now(), k: "online", tick: tickStart, ok: false, err: (err as Error).message.split("\n")[0].slice(0, 300), blocked: err instanceof AnfBlockedError });
-        await onlineHealth.failed(url, err, client);
+        journal({
+          t: Date.now(), k: "online", tick: tickStart, ok: false, err: (err as Error).message.split("\n")[0].slice(0, 300),
+          blocked: err instanceof AnfBlockedError, skus: watches.flatMap((w) => w.shortSkus ?? []),
+        });
+        await onlineHealth.failed(url, err, client, watches.map((w) => w.name).join(" + "));
         continue;
       }
       await onlineHealth.ok(url);
@@ -728,7 +752,9 @@ export async function runAnf(config: AnfConfig): Promise<void> {
       {
         const s: Record<string, [number, string]> = {};
         for (const sku of collection.skus) if (watches.some((w) => watchCovers(sku, w))) s[sku.shortSku] = [sku.inventory, sku.inventoryStatus];
-        journal({ t: Date.now(), k: "online", tick: tickStart, ok: true, ms: checkMs ?? Date.now() - checkStart, via, s });
+        // Watched sizes A&F didn't list at all this check (item taken off the site).
+        const unlisted = watches.flatMap((w) => (w.shortSkus ?? []).filter((sku) => !(sku in s)));
+        journal({ t: Date.now(), k: "online", tick: tickStart, ok: true, ms: checkMs ?? Date.now() - checkStart, via, s, ...(unlisted.length ? { unlisted } : {}) });
       }
 
       for (const watch of watches) {
@@ -736,18 +762,26 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         const key = watchKey(watch);
 
         if (ev.matching.length === 0) {
-          const n = (missing.get(key) ?? 0) + 1;
-          missing.set(key, n);
-          console.warn(`[anf][${ts}] ${describeWatch(watch)} — no matching SKUs on the page (${n}x)`);
-          if (n === FAILURES_BEFORE_HEALTH_ALERT) {
+          // A&F took it off the site (not in the reply at all). That isn't an outage: keep
+          // checking at full pace — re-listing is exactly the moment to catch — and say so once.
+          const since = unlistedSince.get(key) ?? Date.now();
+          if (!unlistedSince.has(key)) {
+            unlistedSince.set(key, since);
+            console.warn(`[anf][${ts}] ${watch.name} — A&F took it off the site (not in its product group anymore); still checking every round`);
             await safeHealthAlert(
-              "A&F watch not found",
-              `${describeWatch(watch)} is no longer on ${url}. It may have been delisted — re-add it from the CLI.`
+              `A&F took ${watch.name} off the site`,
+              `It's no longer listed (not in its product group, not in search). The monitor keeps checking every ${onlineRange[0]}–${onlineRange[1]}s and alerts the moment it's back${watch.stores ? "; in-store checks continue" : ""}. Nothing to do.`
             );
+          } else {
+            console.log(`[anf][${ts}] online ${watch.name} — not listed on A&F (since ${new Date(since).toISOString().slice(0, 16).replace("T", " ")} UTC) · still watching${cacheNote}`);
           }
           continue;
         }
-        missing.set(key, 0);
+        if (unlistedSince.has(key)) {
+          unlistedSince.delete(key);
+          console.log(`[anf][${ts}] ${watch.name} — back on A&F's site`);
+          await safeHealthAlert(`${watch.name} is back on A&F`, `It's listed again. ${ev.newlyAvailable.length ? "It's in stock — see the restock alert." : "Still sold out — the monitor alerts the moment a size comes in stock."}`);
+        }
 
         let alerted = true;
         if (ev.newlyAvailable.length > 0 && ev.colorway) {
@@ -834,14 +868,19 @@ export async function runAnf(config: AnfConfig): Promise<void> {
     for (const [group, watches] of groups) {
       if (storeHealth.paused(group)) continue;
 
+      // Store stock is asked for by size (SKU), so it never depends on the online check: use
+      // the online data's details when it has this item, else the sizes saved on the watch
+      // (an item A&F took off the site can still turn up in a store).
       const coveredByWatch = new Map<AnfWatch, { colorway: AnfColorway; skus: AnfSku[] }>();
       for (const w of watches) {
         const col = latest.get(w.pdpUrl);
-        const colorway = col?.colorways.find((c) => c.productId === w.productId);
-        const skus = col?.skus.filter((s) => watchCovers(s, w)) ?? [];
-        if (colorway && skus.length) coveredByWatch.set(w, { colorway, skus });
+        const fromCol = col?.skus.filter((s) => watchCovers(s, w)) ?? [];
+        const skus = fromCol.length ? fromCol : skusFromWatch(w);
+        const colorway = col?.colorways.find((c) => c.productId === w.productId) ?? colorwayFromWatch(w);
+        if (skus.length) coveredByWatch.set(w, { colorway, skus });
+        else console.warn(`[anf][in-store] ${w.name} has no saved sizes and no online data yet — skipping it this round`);
       }
-      if (coveredByWatch.size === 0) continue; // product page not read yet — nothing to ask about
+      if (coveredByWatch.size === 0) continue;
 
       if (!first) await sleep(jitter(3000));
       first = false;
@@ -857,7 +896,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         );
       } catch (err) {
         journal({ t: Date.now(), k: "store", ok: false, err: (err as Error).message.split("\n")[0].slice(0, 300), blocked: err instanceof AnfBlockedError });
-        await storeHealth.failed(group, err, client);
+        await storeHealth.failed(group, err, client, `in-store (${watches.map((w) => w.name).join(" + ")})`);
         continue;
       }
       await storeHealth.ok(group);
@@ -886,7 +925,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         storeUnits += units;
         console.log(`[anf][${ts}] in-store ${w.name} — ${units} unit(s) across ${ev.watched.length} watched store(s)`);
       }
-      journal({ t: Date.now(), k: "store", ok: true, units: storeUnits, stores: results.length, ...(missingStores.length ? { missing: missingStores } : {}) });
+      journal({ t: Date.now(), k: "store", ok: true, units: storeUnits, stores: results.length, skus: allSkus, ...(missingStores.length ? { missing: missingStores } : {}) });
     }
     saveState(STORE_STATE_NAME, storeState);
   };
