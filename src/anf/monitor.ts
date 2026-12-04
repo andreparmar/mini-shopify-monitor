@@ -13,6 +13,7 @@ import type { AnfCartOutcome, AnfCartResult, AnfCollection, AnfColorway, AnfConf
 const STATE_NAME = "anf";
 const STORE_STATE_NAME = "anf-stores";
 const DISCOVERED_STATE_NAME = "anf-discovered"; // items the keyword search found
+const UNLISTED_STATE_NAME = "anf-unlisted"; // watches A&F has taken off the site, and since when
 const KEYWORD_RANGE: [number, number] = [240, 420]; // keyword search every 4–7 min (new listings, not stock)
 type DiscoveredMap = Record<string, { seen: string[]; watches: AnfWatch[]; initialized: boolean }>; // by owning watch's productId
 const FAILURES_BEFORE_HEALTH_ALERT = 2; // tell you fast when a check type stops working
@@ -601,7 +602,10 @@ export async function runAnf(config: AnfConfig): Promise<void> {
   const storeState = loadState<Record<string, StoreQtyMap>>(STORE_STATE_NAME);
   const onlineHealth = new Health("online");
   const storeHealth = new Health("in-store");
-  const unlistedSince = new Map<string, number>(); // watch key → when A&F stopped listing it
+  // watch key → when A&F stopped listing it. Kept on the volume: a restart must not re-send
+  // the "taken off the site" push, and "since" stays the real time.
+  const unlistedSince = new Map<string, number>(Object.entries(loadState<Record<string, number>>(UNLISTED_STATE_NAME)));
+  const saveUnlisted = () => saveState(UNLISTED_STATE_NAME, Object.fromEntries(unlistedSince));
 
   // Product-page metadata (names, photos, hidden colorways) per URL, refreshed every 30 min.
   const pageMeta = new Map<string, { col: AnfCollection; at: number }>();
@@ -780,6 +784,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
           const since = unlistedSince.get(key) ?? Date.now();
           if (!unlistedSince.has(key)) {
             unlistedSince.set(key, since);
+            saveUnlisted();
             console.warn(`[anf][${ts}] ${watch.name} — A&F took it off the site (not in its product group anymore); still checking every round`);
             await safeHealthAlert(
               `A&F took ${watch.name} off the site`,
@@ -792,6 +797,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         }
         if (unlistedSince.has(key)) {
           unlistedSince.delete(key);
+          saveUnlisted();
           console.log(`[anf][${ts}] ${watch.name} — back on A&F's site`);
           await safeHealthAlert(`${watch.name} is back on A&F`, `It's listed again. ${ev.newlyAvailable.length ? "It's in stock — see the restock alert." : "Still sold out — the monitor alerts the moment a size comes in stock."}`);
         }
