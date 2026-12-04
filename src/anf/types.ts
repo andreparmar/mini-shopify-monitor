@@ -90,6 +90,18 @@ export interface AnfWatch {
   // On an online restock, add the restocked size(s) (1 each) to YOUR A&F bag, signed in
   // with ANF_EMAIL / ANF_PASSWORD (env only). Open the alert → the item is in your bag.
   autoCart?: boolean;
+  // Also search A&F for this item by name, to catch it if it's re-listed as a NEW product
+  // (new product id / SKUs). New matches are announced and then watched automatically.
+  keywords?: AnfKeywordWatch;
+  // Set on watches the keyword search found (not in config.json): the watch that found it.
+  foundBy?: string;
+}
+
+export interface AnfKeywordWatch {
+  search: string; // what's typed into A&F's search, e.g. "home alone"
+  nameIncludes?: string[]; // every phrase must be in the product name (default: [search])
+  includeKids?: boolean; // default false — skip /kids/ products
+  autoCart?: boolean; // add found items to the bag on stock (default false: no lookalikes in your bag)
 }
 
 export interface AnfConfig {

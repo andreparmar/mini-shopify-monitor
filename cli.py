@@ -77,7 +77,8 @@ def format_anf_watch(w):
         stores = "  + in-store: " + (", ".join(names) if names else f"all stores within {st['radiusMiles']} mi")
     discord = f"  + Discord: {', '.join(w['discord'])}" if w.get("discord") else ""
     cart = "  + auto-cart" if w.get("autoCart") else ""
-    return f"{w['name']}  [{sizes}]{stores}{discord}{cart}"
+    kw = f"  + keyword search \"{w['keywords']['search']}\"" if w.get("keywords") else ""
+    return f"{w['name']}  [{sizes}]{stores}{discord}{cart}{kw}"
 
 def format_anf_candidate(c):
     in_stock = sum(1 for s in c["skus"] if s["available"])
@@ -515,6 +516,54 @@ def edit_anf_auto_cart(config):
     save_config(config)
     print(f"  ✓ {format_anf_watch(watches[i])}")
 
+def edit_anf_keywords(config):
+    """Keyword search: catch the item if A&F re-lists it as a new product (new id / SKUs)."""
+    watches = anf_config(config)["watches"]
+    if not watches:
+        print("  No A&F watches.")
+        return
+    i = questionary.select(
+        "Keyword search for which watch?",
+        choices=[questionary.Choice(format_anf_watch(w), value=n) for n, w in enumerate(watches)] + ["← Back"],
+    ).ask()
+    if i is None or i == "← Back":
+        return
+    w = watches[i]
+    print("  Every few minutes the server searches A&F for these words. A NEW product whose name")
+    print("  contains them gets an alert right away and is then watched for this watch's sizes.")
+    if w.get("keywords") and questionary.confirm(f"Turn OFF keyword search \"{w['keywords']['search']}\"?", default=False).ask():
+        w.pop("keywords", None)
+        save_config(config)
+        print(f"  ✓ {format_anf_watch(w)}")
+        return
+    current = w.get("keywords") or {}
+    default_term = current.get("search") or " ".join(w["name"].lower().split()[:2])
+    term = (questionary.text("Search for (what you'd type in A&F's search):", default=default_term).ask() or "").strip()
+    if len(term) < 3:
+        print("  ✗ Need at least 3 characters — unchanged")
+        return
+    words = (questionary.text(
+        "Product name must contain (comma-separated; usually the same):",
+        default=", ".join(current.get("nameIncludes") or [term]),
+    ).ask() or term)
+    phrases = [p.strip() for p in words.split(",") if p.strip()] or [term]
+    kids = bool(questionary.confirm("Include kids' items?", default=current.get("includeKids", False)).ask())
+    cart = bool(questionary.confirm(
+        "Auto-add found items to your bag when in stock? (No = alert only; avoids lookalikes in your bag)",
+        default=current.get("autoCart", False),
+    ).ask())
+    kw = {"search": term}
+    if phrases != [term]:
+        kw["nameIncludes"] = phrases
+    if kids:
+        kw["includeKids"] = True
+    if cart:
+        kw["autoCart"] = True
+    w["keywords"] = kw
+    save_config(config)
+    print(f"  ✓ {format_anf_watch(w)}")
+    print("  Deploy (push → Fly) to start it.")
+
 def remove_anf_watch(config):
     watches = anf_config(config)["watches"]
     if not watches:
@@ -599,7 +648,7 @@ def anf_menu(config):
         action = questionary.select(
             "Action:",
             choices=["What happened? (monitor report)", "Add watch", "In-store stores for a watch", "Discord webhooks for a watch",
-                     "Auto-cart for a watch", "Remove watch", "Online check speed", "In-store check speed", "Discord name & avatar",
+                     "Auto-cart for a watch", "Keyword search for a watch", "Remove watch", "Online check speed", "In-store check speed", "Discord name & avatar",
                      "A&F account (auto-cart sign-in)", "← Back"],
         ).ask()
         if not action or action == "← Back":
@@ -616,6 +665,8 @@ def anf_menu(config):
             edit_anf_discord_style(config)
         elif action == "Auto-cart for a watch":
             edit_anf_auto_cart(config)
+        elif action == "Keyword search for a watch":
+            edit_anf_keywords(config)
         elif action.startswith("A&F account"):
             edit_anf_account(config)
         elif action == "Remove watch":

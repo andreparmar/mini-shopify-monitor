@@ -805,3 +805,41 @@ test("in-store keeps working from a watch's saved sizes when A&F has no online d
   assert.match(msg.message, /Brandon Exchange — 1/);
   assert.equal(msg.actions![2].url, "tel:+18136818895");
 });
+
+import { buildSearchQuery, matchesKeywords, parseSearchResponse, watchForListing } from "./keywords";
+
+test("keyword search: parses A&F's search reply; name must contain every phrase; kids skipped by default", () => {
+  assert.match(buildSearchQuery('home "alone"'), /searchTerm: "home \\"alone\\"", sort: "newest"/);
+  const listings = parseSearchResponse({ data: { searchResults: { productTotalCount: 3, products: [
+    { id: "64214820", name: "toddler home alone crew sweatshirt", collection: "716385", kic: "KIC_273", productPageUrl: "/shop/us/kids/p/toddler-home-alone-crew-sweatshirt-64214320?seq=01" },
+    { id: "70000001", name: "Home Alone  Graphic Crew Sweatshirt", collection: "800001", kic: "KIC_122-1", productPageUrl: "/shop/us/p/home-alone-graphic-crew-sweatshirt-70000000?seq=01" },
+    { id: "63899994", name: "NYC Taxi Crew Sweatshirt", collection: "718691", kic: "KIC_122-2", productPageUrl: "/shop/us/p/nyc-taxi-crew-sweatshirt-63899391?seq=01" },
+  ] } } });
+  assert.equal(listings.length, 3);
+  assert.equal(listings[1].name, "Home Alone Graphic Crew Sweatshirt");
+  assert.equal(listings[1].pdpUrl, "https://www.abercrombie.com/shop/us/p/home-alone-graphic-crew-sweatshirt-70000000?seq=01");
+  assert.equal(listings[0].kids, true);
+  const kw = { search: "home alone" };
+  assert.deepEqual(listings.filter((l) => matchesKeywords(l, kw)).map((l) => l.productId), ["70000001"], "kids skipped, Vertex fuzzy match (NYC Taxi) ignored");
+  assert.deepEqual(listings.filter((l) => matchesKeywords(l, { ...kw, includeKids: true })).map((l) => l.productId), ["64214820", "70000001"]);
+  assert.deepEqual(listings.filter((l) => matchesKeywords(l, { search: "home alone", nameIncludes: ["home alone", "hoodie"] })).length, 0);
+  assert.throws(() => parseSearchResponse({ errors: [{ message: "nope" }] }), /no product list: nope/);
+});
+
+test("keyword search: a found listing is watched for the owner's sizes (length only when the product has lengths)", () => {
+  const col = parsePdp(fixture("anf-pdp-nyc-taxi.html"));
+  const nyc = col.skus.find((s) => s.productId !== HOME_ALONE)!.productId;
+  const listing = { productId: nyc, name: "nyc taxi crew sweatshirt", collectionId: "718691", kicId: "", pdpUrl: "https://www.abercrombie.com/shop/us/p/x?seq=01", kids: false };
+  const parent: AnfWatch = { ...homeAloneLargeRegular, discord: ["HOME_ALONE"], autoCart: true };
+  const { watch, skus } = watchForListing(parent, listing, col, false);
+  assert.ok(skus.length >= 1 && skus.every((s) => s.size === "L" && s.length === "Regular"), "L Regular only");
+  assert.deepEqual(watch.shortSkus, skus.map((s) => s.shortSku));
+  assert.equal(watch.autoCart, false, "found items never auto-cart unless asked");
+  assert.equal(watch.foundBy, parent.name);
+  assert.deepEqual(watch.discord, ["HOME_ALONE"]);
+  // A product with no lengths (e.g. a hoodie): the size alone decides.
+  const noLen = { ...col, skus: col.skus.map((s) => ({ ...s, length: null })) };
+  const r2 = watchForListing(parent, listing, noLen, false);
+  assert.ok(r2.skus.length >= 1 && r2.skus.every((s) => s.size === "L"));
+  assert.deepEqual(r2.watch.lengths, []);
+});

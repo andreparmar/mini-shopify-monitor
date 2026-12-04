@@ -199,7 +199,7 @@ function compactSizes(skus: AnfSku[]): string {
   return [...byLength].map(([len, sizes]) => `${sizes.join(", ")}${len ? ` ${len}` : ""}`).join(" · ");
 }
 
-export type AnfAlertKind = "RESTOCK" | "IN STOCK" | "IN STORE";
+export type AnfAlertKind = "RESTOCK" | "IN STOCK" | "IN STORE" | "NEW LISTING";
 
 // "Clean list" layout (chosen 2026-11-28):
 //   RESTOCK · Classic Essential Tee
@@ -355,7 +355,7 @@ export interface AnfDiscordOptions {
 }
 
 const DISCORD_FIELD_MAX = 1024;
-const KIND_COLOR: Record<AnfAlertKind, number> = { RESTOCK: 0x2ecc71, "IN STOCK": 0x2ecc71, "IN STORE": 0x3498db };
+const KIND_COLOR: Record<AnfAlertKind, number> = { RESTOCK: 0x2ecc71, "IN STOCK": 0x2ecc71, "IN STORE": 0x3498db, "NEW LISTING": 0x9b59b6 };
 const missingWebhookWarned = new Set<string>();
 
 function discordSize(s: AnfSku): string {

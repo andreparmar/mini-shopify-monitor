@@ -43,7 +43,10 @@
         "autoCart": true,
         "color": "Black",
         "kicId": "KIC_122-6782-01837-906",
-        "imageUrl": "https://img.abercrombie.com/is/image/anf/KIC_122-6782-01837-906_prod1.jpg?policy=product-large"
+        "imageUrl": "https://img.abercrombie.com/is/image/anf/KIC_122-6782-01837-906_prod1.jpg?policy=product-large",
+        "keywords": {
+          "search": "home alone"
+        }
       },
       {
         "name": "New England Patriots Muscle Tank",
@@ -73,7 +76,10 @@
     "lastRadius": 55,
     "storeIntervalSeconds": 185,
     "cacheBust": true,
-    "intervalRangeSeconds": [30, 60],
+    "intervalRangeSeconds": [
+      30,
+      60
+    ],
     "storeIntervalRangeSeconds": [
       110,
       260

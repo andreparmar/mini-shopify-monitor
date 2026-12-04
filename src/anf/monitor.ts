@@ -5,12 +5,16 @@ import { AnfBlockedError, AnfClient } from "./http";
 import { parsePdp, watchCovers, withGridPosition, type HiddenColorwayLookup } from "./parse";
 import { BATCH_MAX, fetchCollection, fetchCollectionsBatch } from "./stockapi";
 import { record as journal } from "./journal";
+import { matchesKeywords, searchListings, watchForListing, type SearchListing } from "./keywords";
 import { searchStoreStock, type AnfStoreStock } from "./stores";
 import { AnfAccount, AnfLoginRejectedError, decodeSession, readAccountCredentials, readAccountSession, RESYNC_HINT, type AnfSavedSession } from "./account";
 import type { AnfCartOutcome, AnfCartResult, AnfCollection, AnfColorway, AnfConfig, AnfSku, AnfStateMap, AnfWatch } from "./types";
 
 const STATE_NAME = "anf";
 const STORE_STATE_NAME = "anf-stores";
+const DISCOVERED_STATE_NAME = "anf-discovered"; // items the keyword search found
+const KEYWORD_RANGE: [number, number] = [240, 420]; // keyword search every 4–7 min (new listings, not stock)
+type DiscoveredMap = Record<string, { seen: string[]; watches: AnfWatch[]; initialized: boolean }>; // by owning watch's productId
 const FAILURES_BEFORE_HEALTH_ALERT = 2; // tell you fast when a check type stops working
 const NON_BLOCK_RETRY_MS = 30_000; // retry spacing after a non-block failure (× failures in a row)
 const RAMP_START = 3; // pace ×3 right after a block…
@@ -142,7 +146,9 @@ function describeWatch(w: AnfWatch): string {
     : "";
   const discord = w.discord?.length ? ` + Discord ${w.discord.join(",")}` : "";
   const cart = w.autoCart ? " + auto-cart" : "";
-  return `${w.name} [${sizes}]${stores}${discord}${cart}`;
+  const kw = w.keywords ? ` + keyword search "${w.keywords.search}"` : "";
+  const found = w.foundBy ? ` (found by keyword search for ${w.foundBy})` : "";
+  return `${w.name} [${sizes}]${stores}${discord}${cart}${kw}${found}`;
 }
 
 export function watchKey(w: AnfWatch): string {
@@ -579,6 +585,13 @@ async function heartbeat(): Promise<void> {
 // ── Runner ───────────────────────────────────────────────────────────────────
 
 export async function runAnf(config: AnfConfig): Promise<void> {
+  // Items the keyword search found earlier (kept on the volume, never in config.json).
+  const discovered = loadState<DiscoveredMap>(DISCOVERED_STATE_NAME);
+  for (const parent of config.watches.filter((w) => w.keywords)) {
+    for (const w of discovered[parent.productId]?.watches ?? []) {
+      if (!config.watches.some((x) => x.productId === w.productId)) config.watches.push(w);
+    }
+  }
   journal({
     t: Date.now(), k: "start",
     watching: Object.fromEntries(config.watches.flatMap((w) => (w.shortSkus ?? []).map((sku, i) => [sku, `${w.name} ${w.sizeLabels?.[i] ?? ""}`.trim()]))),
@@ -949,6 +962,82 @@ export async function runAnf(config: AnfConfig): Promise<void> {
   };
   // Longest legitimate wait = the range max × the post-block slowdown.
   startWatchdog(lastTickDone, { online: onlineRange[1] * RAMP_START, "in-store": storeRange[1] * RAMP_START });
+
+  // ── Keyword search: catch the item if A&F re-lists it as a new product ─────────
+  const searchHealth = new Health("keyword search");
+  const keywordTick = async () => {
+    for (const parent of config.watches.filter((w) => w.keywords)) {
+      const kw = parent.keywords!;
+      const key = `search:${parent.productId}`;
+      if (searchHealth.paused(key)) continue;
+      let results: SearchListing[];
+      try {
+        results = await searchListings(client, kw.search);
+      } catch (err) {
+        journal({ t: Date.now(), k: "search", ok: false, term: kw.search, err: (err as Error).message.split("\n")[0].slice(0, 300) });
+        await searchHealth.failed(key, err, client, `keyword search "${kw.search}"`);
+        continue;
+      }
+      await searchHealth.ok(key);
+      const entry = (discovered[parent.productId] ??= { seen: [], watches: [], initialized: false });
+      const matching = results.filter((l) => matchesKeywords(l, kw) && l.productId !== parent.productId);
+      const fresh = matching.filter((l) => !entry.seen.includes(l.productId) && !config.watches.some((w) => w.productId === l.productId));
+      const kidsSkipped = kw.includeKids ? 0 : results.filter((l) => l.kids && matchesKeywords({ ...l, kids: false }, kw)).length;
+      console.log(
+        `[anf][search] "${kw.search}": ${results.length} results · ${matching.length} match${kidsSkipped ? ` (${kidsSkipped} kids' item(s) skipped)` : ""} · ${fresh.length} new`
+      );
+      journal({ t: Date.now(), k: "search", ok: true, term: kw.search, results: results.length, matches: matching.length, fresh: fresh.length });
+
+      // First run with many existing matches: one summary instead of a burst of pushes.
+      const quietFirstRun = !entry.initialized && fresh.length > 3;
+      for (const l of fresh) {
+        let col: AnfCollection | undefined;
+        try {
+          const r = await fetchCollectionsBatch(client, [{ key: l.productId, collectionId: l.collectionId, productId: l.productId, hidden: hiddenFromWatches([]) }], l.pdpUrl);
+          col = r.get(l.productId)?.col;
+          if (!col) throw r.get(l.productId)?.err ?? new Error("no collection data");
+        } catch (err) {
+          console.warn(`[anf][search] couldn't read ${l.name} (${(err as Error).message.split("\n")[0]}) — will retry next search`);
+          continue; // not marked seen → retried
+        }
+        const { watch, skus } = watchForListing(parent, l, col, kw.autoCart ?? false);
+        const cw = col.colorways.find((c) => c.productId === l.productId);
+        const shown = skus.length ? skus : col.skus.filter((x) => x.productId === l.productId);
+        if (!quietFirstRun && cw && shown.length) {
+          let cart: AnfCartResult | undefined;
+          const avail = skus.filter((x) => x.available);
+          if (watch.autoCart && avail.length) cart = await autoCart(acct.account, acct.reason(), avail, watch.pdpUrl);
+          try {
+            await sendAnfRestockAlert(cw, shown, "NEW LISTING", "", undefined, discordFor(config, watch, col), cart);
+          } catch (err) {
+            console.error(`[anf][ERROR] new-listing alert failed for ${l.name}:`, err);
+            continue; // not marked seen → the next search retries the alert
+          }
+          journal({ t: Date.now(), k: "alert", kind: "NEW LISTING", name: watch.name, sizes: shown.filter((x) => x.available).map((x) => `${x.label} (${x.shortSku}) ×${x.inventory}`) });
+        }
+        console.log(`[anf][search] NEW LISTING ${watch.name} (${l.productId}, collection ${l.collectionId}) — now watching ${watch.sizeLabels?.join(", ") || "all sizes"}`);
+        entry.seen.push(l.productId);
+        entry.watches.push(watch);
+        config.watches.push(watch);
+        byUrl.set(watch.pdpUrl, [...(byUrl.get(watch.pdpUrl) ?? []), watch]);
+        latest.set(watch.pdpUrl, col);
+        for (const x of skus) state[x.shortSku] = { available: x.available, inventory: x.inventory }; // already announced
+        journal({ t: Date.now(), k: "watch", watching: Object.fromEntries(skus.map((x) => [x.shortSku, `${watch.name} ${x.length ? `${x.size} ${x.length}` : x.size}`])) });
+      }
+      if (quietFirstRun) {
+        await safeHealthAlert(
+          `Keyword search on: ${fresh.length} listings match "${kw.search}"`,
+          `Now watching them for ${parent.sizeLabels?.join(", ") || parent.sizes.join("/") || "your sizes"}: ${fresh.map((l) => l.name).slice(0, 10).join(", ")}${fresh.length > 10 ? "…" : ""}. You'll get alerts for restocks and any NEW listing.`
+        );
+      }
+      entry.initialized = true;
+      saveState(DISCOVERED_STATE_NAME, discovered);
+      saveState(STATE_NAME, state);
+    }
+  };
+  if (config.watches.some((w) => w.keywords)) {
+    setTimeout(loop(keywordTick, KEYWORD_RANGE, "keyword search", searchHealth), jitter(20_000, 0.5));
+  }
 
   await loop(onlineTick, onlineRange, "online", onlineHealth)();
   if (storeWatches.length) {

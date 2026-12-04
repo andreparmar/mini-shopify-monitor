@@ -71,6 +71,17 @@ function validateAnf(anf: AnfConfig | undefined): void {
     if (w.autoCart !== undefined && typeof w.autoCart !== "boolean") {
       throw new Error(`${label} autoCart must be true or false`);
     }
+    if (w.keywords !== undefined) {
+      const kw = w.keywords;
+      if (!kw || typeof kw.search !== "string" || kw.search.trim().length < 3) throw new Error(`${label} keywords.search must be at least 3 characters`);
+      if (kw.nameIncludes !== undefined && (!Array.isArray(kw.nameIncludes) || kw.nameIncludes.some((x) => typeof x !== "string" || !x.trim()))) {
+        throw new Error(`${label} keywords.nameIncludes must be a list of words/phrases`);
+      }
+      for (const f of ["includeKids", "autoCart"] as const) {
+        if (kw[f] !== undefined && typeof kw[f] !== "boolean") throw new Error(`${label} keywords.${f} must be true or false`);
+      }
+    }
+    if (w.foundBy !== undefined) throw new Error(`${label} foundBy is set by the monitor — remove it from config.json`);
     if (w.stores) {
       const st = w.stores;
       if (!Number.isFinite(st.radiusMiles) || st.radiusMiles <= 0) throw new Error(`${label} stores.radiusMiles must be > 0`);

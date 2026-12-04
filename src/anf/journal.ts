@@ -19,7 +19,11 @@ export type JournalEntry =
   | { t: number; k: "store"; ok: true; units: number; stores: number; missing?: string[]; skus?: string[] }
   | { t: number; k: "store"; ok: false; err: string; blocked: boolean }
   | { t: number; k: "alert"; kind: string; name: string; sizes: string[]; cart?: string }
-  | { t: number; k: "health"; title: string };
+  | { t: number; k: "health"; title: string }
+  | { t: number; k: "search"; ok: true; term: string; results: number; matches: number; fresh: number }
+  | { t: number; k: "search"; ok: false; term: string; err: string }
+  // A watch added while running (the keyword search found a new listing).
+  | { t: number; k: "watch"; watching: Record<string, string> };
 
 export const KEEP_DAYS = 14;
 const STORE_GAP_WARN_MS = 15 * 60_000; // in-store checks run every ~2–4 min
@@ -109,7 +113,9 @@ export function summarize(entries: JournalEntry[], sinceMs: number, now = Date.n
   // Per size — coverage is judged for EVERY watched size, so one healthy watch can never
   // hide another that wasn't being checked.
   const lastStart = [...starts].reverse().find((e) => e.watching && Object.keys(e.watching).length);
-  const names: Record<string, string> = Object.assign({}, ...starts.map((e) => e.watching ?? {}));
+  const added = entries.filter((e): e is Extract<JournalEntry, { k: "watch" }> => e.k === "watch");
+  const addedSinceStart = added.filter((e) => !lastStart || e.t >= lastStart.t);
+  const names: Record<string, string> = Object.assign({}, ...starts.map((e) => e.watching ?? {}), ...added.map((e) => e.watching));
   type SkuInfo = { checks: number[]; max: number; firstIn?: number; lastIn?: number; statuses: Set<string>; unlistedFrom?: number; failures: number };
   const info = new Map<string, SkuInfo>();
   const get = (sku: string) => {
@@ -138,7 +144,9 @@ export function summarize(entries: JournalEntry[], sinceMs: number, now = Date.n
   }
   for (const e of badOnline) for (const sku of e.skus ?? []) get(sku).failures++;
   // Sizes this run is meant to watch (from the latest start); fall back to every size seen.
-  const watched = lastStart?.watching ? Object.keys(lastStart.watching) : [...info.keys()];
+  const watched = lastStart?.watching
+    ? [...new Set([...Object.keys(lastStart.watching), ...addedSinceStart.flatMap((e) => Object.keys(e.watching))])]
+    : [...info.keys()];
   for (const sku of watched) get(sku);
 
   const skuGaps = new Map<string, { longest: number; from: number; big: Array<{ from: number; ms: number }> }>();
@@ -202,6 +210,16 @@ export function summarize(entries: JournalEntry[], sinceMs: number, now = Date.n
         L.push(`  ⚠️ ${names[sku] ?? sku}: no in-store check for ${fmtDur(worst.ms)} (from ${fmtTime(worst.from)})`);
       }
     }
+  }
+
+  const searches = entries.filter((e): e is Extract<JournalEntry, { k: "search" }> => e.k === "search");
+  if (searches.length) {
+    const okS = searches.filter((e): e is Extract<JournalEntry, { k: "search"; ok: true }> => e.ok);
+    const terms = [...new Set(searches.map((e) => e.term))];
+    const lastOk = okS.length ? okS[okS.length - 1].t : null;
+    L.push("");
+    L.push(`Keyword search (${terms.map((x) => `"${x}"`).join(", ")}): ${okS.length} searches · ${searches.length - okS.length} failed · new listings found: ${okS.reduce((a, e) => a + e.fresh, 0)}`);
+    if (lastOk && now - lastOk > 30 * 60_000) L.push(`  ⚠️ no successful keyword search for ${fmtDur(now - lastOk)}`);
   }
 
   L.push("");
