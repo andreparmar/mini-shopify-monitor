@@ -90,6 +90,9 @@ export interface AnfWatch {
   // On an online restock, add the restocked size(s) (1 each) to YOUR A&F bag, signed in
   // with ANF_EMAIL / ANF_PASSWORD (env only). Open the alert → the item is in your bag.
   autoCart?: boolean;
+  // Ping (priority 3, not the loud restock alert) whenever ANY size's unit count changes,
+  // e.g. "M Regular 12 → 11". Default on; set false to only hear about restocks.
+  stockChanges?: boolean;
   // Also search A&F for this item by name, to catch it if it's re-listed as a NEW product
   // (new product id / SKUs). New matches are announced and then watched automatically.
   keywords?: AnfKeywordWatch;

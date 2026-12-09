@@ -77,6 +77,7 @@ def format_anf_watch(w):
         stores = "  + in-store: " + (", ".join(names) if names else f"all stores within {st['radiusMiles']} mi")
     discord = f"  + Discord: {', '.join(w['discord'])}" if w.get("discord") else ""
     cart = "  + auto-cart" if w.get("autoCart") else ""
+    cart += "  (restocks only, no stock-change pings)" if w.get("stockChanges") is False else ""
     kw = f"  + keyword search \"{w['keywords']['search']}\"" if w.get("keywords") else ""
     return f"{w['name']}  [{sizes}]{stores}{discord}{cart}{kw}"
 
@@ -516,6 +517,32 @@ def edit_anf_auto_cart(config):
     save_config(config)
     print(f"  ✓ {format_anf_watch(watches[i])}")
 
+def edit_anf_stock_changes(config):
+    """On by default: a quieter ping whenever any size's unit count changes (e.g. M 12 → 11)."""
+    watches = anf_config(config)["watches"]
+    if not watches:
+        print("  No A&F watches.")
+        return
+    i = questionary.select(
+        "Stock-change pings for which watch?",
+        choices=[questionary.Choice(format_anf_watch(w), value=n) for n, w in enumerate(watches)] + ["← Back"],
+    ).ask()
+    if i is None or i == "← Back":
+        return
+    on = questionary.confirm(
+        "Ping whenever any size's stock changes (e.g. \"M Regular 12 → 11\")? No = only restock alerts.",
+        default=watches[i].get("stockChanges", True),
+    ).ask()
+    if on is None:
+        return
+    if on:
+        watches[i].pop("stockChanges", None)
+    else:
+        watches[i]["stockChanges"] = False
+    save_config(config)
+    print(f"  ✓ {format_anf_watch(watches[i])}")
+    print("  Deploy (push → Fly) to apply it.")
+
 def edit_anf_keywords(config):
     """Keyword search: catch the item if A&F re-lists it as a new product (new id / SKUs)."""
     watches = anf_config(config)["watches"]
@@ -648,7 +675,7 @@ def anf_menu(config):
         action = questionary.select(
             "Action:",
             choices=["What happened? (monitor report)", "Add watch", "In-store stores for a watch", "Discord webhooks for a watch",
-                     "Auto-cart for a watch", "Keyword search for a watch", "Remove watch", "Online check speed", "In-store check speed", "Discord name & avatar",
+                     "Auto-cart for a watch", "Stock-change pings for a watch", "Keyword search for a watch", "Remove watch", "Online check speed", "In-store check speed", "Discord name & avatar",
                      "A&F account (auto-cart sign-in)", "← Back"],
         ).ask()
         if not action or action == "← Back":
@@ -665,6 +692,8 @@ def anf_menu(config):
             edit_anf_discord_style(config)
         elif action == "Auto-cart for a watch":
             edit_anf_auto_cart(config)
+        elif action == "Stock-change pings for a watch":
+            edit_anf_stock_changes(config)
         elif action == "Keyword search for a watch":
             edit_anf_keywords(config)
         elif action.startswith("A&F account"):

@@ -71,6 +71,9 @@ function validateAnf(anf: AnfConfig | undefined): void {
     if (w.autoCart !== undefined && typeof w.autoCart !== "boolean") {
       throw new Error(`${label} autoCart must be true or false`);
     }
+    if (w.stockChanges !== undefined && typeof w.stockChanges !== "boolean") {
+      throw new Error(`${label} stockChanges must be true or false`);
+    }
     if (w.keywords !== undefined) {
       const kw = w.keywords;
       if (!kw || typeof kw.search !== "string" || kw.search.trim().length < 3) throw new Error(`${label} keywords.search must be at least 3 characters`);

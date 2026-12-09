@@ -199,7 +199,7 @@ function compactSizes(skus: AnfSku[]): string {
   return [...byLength].map(([len, sizes]) => `${sizes.join(", ")}${len ? ` ${len}` : ""}`).join(" · ");
 }
 
-export type AnfAlertKind = "RESTOCK" | "IN STOCK" | "IN STORE" | "NEW LISTING";
+export type AnfAlertKind = "RESTOCK" | "IN STOCK" | "IN STORE" | "NEW LISTING" | "STOCK CHANGE";
 
 // "Clean list" layout (chosen 2026-11-28):
 //   RESTOCK · Classic Essential Tee
@@ -352,10 +352,11 @@ export interface AnfDiscordOptions {
   username?: string;
   avatarUrl?: string;
   allSkus?: AnfSku[]; // every size of the colorway, for "Sizes in Stock"
+  note?: string; // extra line under the embed's headline (e.g. what changed)
 }
 
 const DISCORD_FIELD_MAX = 1024;
-const KIND_COLOR: Record<AnfAlertKind, number> = { RESTOCK: 0x2ecc71, "IN STOCK": 0x2ecc71, "IN STORE": 0x3498db, "NEW LISTING": 0x9b59b6 };
+const KIND_COLOR: Record<AnfAlertKind, number> = { RESTOCK: 0x2ecc71, "IN STOCK": 0x2ecc71, "IN STORE": 0x3498db, "NEW LISTING": 0x9b59b6, "STOCK CHANGE": 0xf39c12 };
 const missingWebhookWarned = new Set<string>();
 
 function discordSize(s: AnfSku): string {
@@ -421,7 +422,7 @@ export function buildAnfDiscordPayload(
         title: `${prefix}${colorway.name}`.slice(0, 256),
         // The app link: opens the A&F app on phones, and Branch sends desktop to the web page.
         url: anfAppLink(colorway),
-        description: `${titlePrefix}${[kind, titleCase(colorway.color), priceShort(skus[0])].filter(Boolean).join(" · ")}`,
+        description: `${titlePrefix}${[kind, titleCase(colorway.color), priceShort(skus[0])].filter(Boolean).join(" · ")}${opts.note ? `\n${opts.note}` : ""}`.slice(0, 4096),
         color: KIND_COLOR[kind],
         ...(colorway.imageUrl ? { thumbnail: { url: colorway.imageUrl } } : {}),
         fields,
@@ -538,6 +539,69 @@ export async function sendAnfRestockAlert(
     // In the background: the phone alert is already out, and the next stock check must not
     // wait on Discord (retries can take a while). Errors are logged inside.
     void sendAnfDiscord(colorway, skus, kind, stores, discord, titlePrefix).catch((err) =>
+      console.error(`[anf][ERROR] Discord send crashed: ${(err as Error).message}`)
+    );
+  }
+}
+
+// ── Stock change: any size's unit count moved ────────────────────────────────
+//
+// Lower-key than a restock (priority 3, not 5): it's for watching an item sell down or
+// fill in, e.g. "M Regular 12 → 11". A watched size coming back in stock still gets the
+// loud RESTOCK alert (and auto-cart) on its own.
+//   📉 STOCK CHANGE · Home Alone Crew Sweatshirt
+//   Heather Gray · $85
+//
+//   M Regular 12 → 11 (−1)
+//   XL Regular 12 → 0 — sold out
+//
+//   🛒 Online now — M Regular 11 · Sold out: XS, S, L, XL, XXL
+export interface AnfStockChange {
+  sku: AnfSku;
+  before: number | null; // null = a size A&F didn't list before
+  after: number;
+}
+
+export function describeStockChange(c: AnfStockChange): string {
+  const name = anfSizeName(c.sku);
+  if (c.before === null) return `${name} — new size, ${c.after > 0 ? `${c.after} in stock` : "sold out"}`;
+  const diff = c.after - c.before;
+  const tail = c.after === 0 ? " — sold out" : c.before === 0 ? " — back in stock" : "";
+  return `${name} ${c.before} → ${c.after} (${diff > 0 ? "+" : "−"}${Math.abs(diff)})${tail}`;
+}
+
+export function buildAnfStockChangeMessage(colorway: AnfColorway, changes: AnfStockChange[], allSkus: AnfSku[]): Omit<NtfyJsonMessage, "topic"> {
+  const up = changes.some((c) => c.after > (c.before ?? 0));
+  const down = changes.some((c) => c.after < (c.before ?? 0));
+  const icon = up && !down ? "📈" : down && !up ? "📉" : "🔄";
+  const inStock = allSkus.filter((s) => s.available);
+  const soldOut = allSkus.filter((s) => !s.available);
+  const now = inStock.length
+    ? `🛒 Online now — ${inStock.map((s) => `${anfSizeName(s)} ${s.orderNote ?? s.inventory}`).join(" · ")}${soldOut.length ? ` · Sold out: ${compactSizes(soldOut)}` : ""}`
+    : "🛒 Online now — all sold out";
+  const itemNo = colorway.kicId.replace(/^KIC_/, "");
+  const appLink = anfAppLink(colorway);
+  return {
+    title: `${icon} STOCK CHANGE · ${colorway.name}`,
+    message: [[titleCase(colorway.color), priceShort(allSkus[0])].filter(Boolean).join(" · "), "", ...changes.map(describeStockChange), "", now, ...(itemNo ? ["", `#${itemNo}`] : [])].join("\n"),
+    priority: 3,
+    tags: [up && !down ? "chart_with_upwards_trend" : "chart_with_downwards_trend"],
+    click: appLink,
+    actions: [
+      { action: "view", label: "A&F App", url: appLink },
+      { action: "view", label: "View Product", url: colorway.pdpUrl.replace(/^https:/, "http:") },
+    ],
+  };
+}
+
+export async function sendAnfStockChangeAlert(colorway: AnfColorway, changes: AnfStockChange[], allSkus: AnfSku[], discord?: AnfDiscordOptions): Promise<void> {
+  const msg = buildAnfStockChangeMessage(colorway, changes, allSkus);
+  await publishJson(msg); // throws → the monitor keeps the old levels and retries next check
+  stats.alert("STOCK CHANGE");
+  console.log(`[anf][SENT] ${msg.title} — ${changes.map(describeStockChange).join(", ")}`);
+  if (discord?.labels.length) {
+    const note = changes.map(describeStockChange).join("\n");
+    void sendAnfDiscord(colorway, allSkus, "STOCK CHANGE", undefined, { ...discord, allSkus, note }).catch((err) =>
       console.error(`[anf][ERROR] Discord send crashed: ${(err as Error).message}`)
     );
   }

@@ -847,3 +847,44 @@ test("keyword search: a found listing is watched for the owner's sizes (length o
   assert.ok(r2.skus.length >= 1 && r2.skus.every((s) => s.size === "L"));
   assert.deepEqual(r2.watch.lengths, []);
 });
+
+import { stockChanges } from "./monitor";
+import { buildAnfStockChangeMessage, describeStockChange } from "../notifier";
+import type { AnfColorway } from "./types";
+
+test("stock change: any size's unit count moving is a change; the first look only sets the baseline", () => {
+  const mk = (size: string, inventory: number): AnfSku => ({
+    shortSku: `6788239${size.length}${inventory}${size}`, productId: "64219319", size, length: "Regular", label: `${size} X Regular`,
+    inventory, inventoryStatus: inventory ? "Available" : "Unavailable", available: inventory > 0, orderNote: null,
+    price: "$85", originalPrice: null, memberPrice: null, memberLabel: null,
+  });
+  const m = { ...mk("M", 11), shortSku: "678823908" };
+  const xl = { ...mk("XL", 0), shortSku: "678823916" };
+  const l = { ...mk("L", 0), shortSku: "678823941" };
+  const before = { "678823908": 12, "678823916": 12, "678823941": 0 };
+
+  assert.deepEqual(stockChanges(undefined, [m, xl, l]), [], "no baseline → no ping");
+  assert.deepEqual(stockChanges({ "678823908": 11, "678823916": 0, "678823941": 0 }, [m, xl, l]), [], "nothing moved");
+  const ch = stockChanges(before, [m, xl, l]);
+  assert.deepEqual(ch.map((c) => [c.sku.size, c.before, c.after]), [["M", 12, 11], ["XL", 12, 0]]);
+  assert.equal(describeStockChange(ch[0]), "M Regular 12 → 11 (−1)");
+  assert.equal(describeStockChange(ch[1]), "XL Regular 12 → 0 (−12) — sold out");
+  assert.equal(describeStockChange({ sku: { ...l, inventory: 3, available: true }, before: 0, after: 3 }), "L Regular 0 → 3 (+3) — back in stock");
+  const added = stockChanges({ "678823908": 11 }, [m, { ...l, inventory: 5, available: true }]);
+  assert.equal(describeStockChange(added[0]), "L Regular — new size, 5 in stock");
+
+  const colorway: AnfColorway = {
+    productId: "64219319", name: "Home Alone Crew Sweatshirt", color: "heather gray", kicId: "KIC_122-26070-02157-112", storeItemNumber: null,
+    webItemNumber: null, pdpUrl: "https://www.abercrombie.com/shop/us/p/home-alone-crew-sweatshirt-64219319", imageUrl: "", gender: "M", hidden: false, collectionId: "728608",
+  };
+  const msg = buildAnfStockChangeMessage(colorway, ch, [m, xl, l]);
+  assert.equal(msg.title, "📉 STOCK CHANGE · Home Alone Crew Sweatshirt");
+  assert.equal(msg.priority, 3, "quieter than a restock (5)");
+  assert.match(msg.message, /M Regular 12 → 11 \(−1\)\nXL Regular 12 → 0 \(−12\) — sold out/);
+  assert.match(msg.message, /🛒 Online now — M Regular 11 · Sold out: /);
+  assert.ok(msg.click?.startsWith("https://abercrombie.app.link?"), "opens the A&F app");
+
+  const d = buildAnfDiscordPayload(colorway, [m, xl, l], "STOCK CHANGE", undefined, { note: ch.map(describeStockChange).join("\n") }) as any;
+  assert.match(d.embeds[0].description, /^STOCK CHANGE · Heather Gray · \$85\nM Regular 12 → 11/);
+  assert.equal(d.embeds[0].color, 0xf39c12);
+});

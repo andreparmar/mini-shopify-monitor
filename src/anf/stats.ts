@@ -116,7 +116,7 @@ export function buildSnapshotEmbed(
       ? { text: `🟡 Running, with ${blocked} blocked / ${failed} failed checks since the last snapshot`, color: 0xf1c40f }
       : { text: "🟢 Healthy — every check succeeded", color: 0x2ecc71 };
 
-  const alertKinds = ["RESTOCK", "IN STOCK", "IN STORE", "NEW LISTING"];
+  const alertKinds = ["RESTOCK", "IN STOCK", "IN STORE", "NEW LISTING", "STOCK CHANGE"];
   const alertText = alertKinds.map((k) => `${w.alerts[k] ?? 0} ${k.toLowerCase()}`).join(" · ");
 
   const fields = [

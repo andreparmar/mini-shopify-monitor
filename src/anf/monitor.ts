@@ -1,5 +1,8 @@
 import { loadState, saveState } from "../state";
-import { checkDiscordWebhook, discordWebhookFor, DiscordWebhookGoneError, postDiscord, sendAnfHealthAlert, sendAnfRestockAlert, type AnfDiscordOptions } from "../notifier";
+import {
+  checkDiscordWebhook, describeStockChange, discordWebhookFor, DiscordWebhookGoneError, postDiscord, sendAnfHealthAlert, sendAnfRestockAlert, sendAnfStockChangeAlert,
+  type AnfDiscordOptions, type AnfStockChange,
+} from "../notifier";
 import { ago, buildSnapshotEmbed, dueSlot, stats, type CheckKind, type WatchStockLine } from "./stats";
 import { AnfBlockedError, AnfClient } from "./http";
 import { parsePdp, watchCovers, withGridPosition, type HiddenColorwayLookup } from "./parse";
@@ -13,6 +16,7 @@ import type { AnfCartOutcome, AnfCartResult, AnfCollection, AnfColorway, AnfConf
 const STATE_NAME = "anf";
 const STORE_STATE_NAME = "anf-stores";
 const DISCOVERED_STATE_NAME = "anf-discovered"; // items the keyword search found
+const LEVELS_STATE_NAME = "anf-levels"; // productId → shortSku → units, for stock-change pings
 const UNLISTED_STATE_NAME = "anf-unlisted"; // watches A&F has taken off the site, and since when
 const KEYWORD_RANGE: [number, number] = [240, 420]; // keyword search every 4–7 min (new listings, not stock)
 type DiscoveredMap = Record<string, { seen: string[]; watches: AnfWatch[]; initialized: boolean }>; // by owning watch's productId
@@ -224,6 +228,15 @@ export class Health {
     this.failures.set(key, 0);
     this.pausedUntil.delete(key);
   }
+}
+
+// Sizes whose unit count differs from the last check. No baseline yet (first check of a
+// product, or a fresh install) → nothing: the first look sets the baseline silently.
+export function stockChanges(before: Record<string, number> | undefined, own: AnfSku[]): AnfStockChange[] {
+  if (!before) return [];
+  return own
+    .filter((s) => before[s.shortSku] !== s.inventory)
+    .map((s) => ({ sku: s, before: s.shortSku in before ? before[s.shortSku] : null, after: s.inventory }));
 }
 
 function discordFor(config: AnfConfig, w: AnfWatch, col: AnfCollection | undefined): AnfDiscordOptions | undefined {
@@ -593,8 +606,13 @@ export async function runAnf(config: AnfConfig): Promise<void> {
   for (const parent of config.watches.filter((w) => w.keywords)) {
     for (const saved of discovered[parent.productId]?.watches ?? []) {
       if (config.watches.some((x) => x.productId === saved.productId)) continue;
-      const { stores: _old, ...rest } = saved;
-      config.watches.push({ ...rest, ...(parent.stores ? { stores: parent.stores } : {}), autoCart: parent.keywords!.autoCart ?? false });
+      const { stores: _old, stockChanges: _sc, ...rest } = saved;
+      config.watches.push({
+        ...rest,
+        ...(parent.stores ? { stores: parent.stores } : {}),
+        ...(parent.stockChanges === false ? { stockChanges: false } : {}),
+        autoCart: parent.keywords!.autoCart ?? false,
+      });
     }
   }
   journal({
@@ -610,6 +628,10 @@ export async function runAnf(config: AnfConfig): Promise<void> {
   // the "taken off the site" push, and "since" stays the real time.
   const unlistedSince = new Map<string, number>(Object.entries(loadState<Record<string, number>>(UNLISTED_STATE_NAME)));
   const saveUnlisted = () => saveState(UNLISTED_STATE_NAME, Object.fromEntries(unlistedSince));
+  // Last-seen units of every size of each watched product (kept on the volume, so a restart
+  // never pings old changes and never misses one made while it was down).
+  const levels = loadState<Record<string, Record<string, number>>>(LEVELS_STATE_NAME);
+  let levelsDirty = false;
 
   // Product-page metadata (names, photos, hidden colorways) per URL, refreshed every 30 min.
   const pageMeta = new Map<string, { col: AnfCollection; at: number }>();
@@ -778,9 +800,11 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         journal({ t: Date.now(), k: "online", tick: tickStart, ok: true, ms: checkMs ?? Date.now() - checkStart, via, s, ...(unlisted.length ? { unlisted } : {}) });
       }
 
+      const restockSkus = new Set<string>(); // sizes the loud restock alert covers this check
       for (const watch of watches) {
         const ev = evaluateWatch(collection, watch, state);
         const key = watchKey(watch);
+        for (const s of ev.newlyAvailable) restockSkus.add(s.shortSku);
 
         if (ev.matching.length === 0) {
           // A&F took it off the site (not in the reply at all). That isn't an outage: keep
@@ -843,8 +867,36 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         const summary = ev.matching.map((s) => `${s.label}: ${s.available ? (s.orderNote ?? s.inventory) : "sold out"}`).join(" · ");
         console.log(`[anf][${ts}] online ${watch.name} — ${summary}${cacheNote} · ${replyProof(ev.matching, collection)}`);
       }
+
+      // Stock-change pings: every size of each watched product, not only the watched ones.
+      for (const pid of new Set(watches.map((w) => w.productId))) {
+        const own = collection.skus.filter((s) => s.productId === pid);
+        if (own.length === 0) continue; // not listed right now: keep the last levels
+        const owner = watches.find((w) => w.productId === pid)!;
+        const now = Object.fromEntries(own.map((s) => [s.shortSku, s.inventory]));
+        const before = levels[pid];
+        const changes = stockChanges(before, own).filter((c) => !restockSkus.has(c.sku.shortSku));
+        if (changes.length && watches.some((w) => w.productId === pid && w.stockChanges !== false)) {
+          const colorway = collection.colorways.find((c) => c.productId === pid) ?? colorwayFromWatch(owner);
+          try {
+            await sendAnfStockChangeAlert(colorway, changes, own, discordFor(config, owner, collection));
+            journal({ t: Date.now(), k: "alert", kind: "STOCK CHANGE", name: owner.name, sizes: changes.map(describeStockChange) });
+          } catch (err) {
+            console.error(`[anf][ERROR] stock-change ping failed for ${owner.name} — retrying next check:`, err);
+            continue; // keep the old levels so the next check re-sends it
+          }
+        }
+        if (!before || stockChanges(before, own).length || Object.keys(before).length !== own.length) {
+          levels[pid] = now;
+          levelsDirty = true;
+        }
+      }
     }
     saveState(STATE_NAME, state);
+    if (levelsDirty) {
+      saveState(LEVELS_STATE_NAME, levels);
+      levelsDirty = false;
+    }
   };
 
   // A picked store missing from A&F's reply would otherwise read as "nothing there" forever
