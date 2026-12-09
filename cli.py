@@ -549,7 +549,7 @@ def edit_anf_keywords(config):
     phrases = [p.strip() for p in words.split(",") if p.strip()] or [term]
     kids = bool(questionary.confirm("Include kids' items?", default=current.get("includeKids", False)).ask())
     cart = bool(questionary.confirm(
-        "Auto-add found items to your bag when in stock? (No = alert only; avoids lookalikes in your bag)",
+        "Auto-add found items to your bag when in stock? Applies to items already found too. (No = alert only; avoids lookalikes in your bag)",
         default=current.get("autoCart", False),
     ).ask())
     kw = {"search": term}

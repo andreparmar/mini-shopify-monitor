@@ -588,9 +588,13 @@ async function heartbeat(): Promise<void> {
 export async function runAnf(config: AnfConfig): Promise<void> {
   // Items the keyword search found earlier (kept on the volume, never in config.json).
   const discovered = loadState<DiscoveredMap>(DISCOVERED_STATE_NAME);
+  // A found item follows its parent watch's CURRENT settings (stores, auto-cart), so changing
+  // them in cli.py applies to items already found, not only to future finds.
   for (const parent of config.watches.filter((w) => w.keywords)) {
-    for (const w of discovered[parent.productId]?.watches ?? []) {
-      if (!config.watches.some((x) => x.productId === w.productId)) config.watches.push(w);
+    for (const saved of discovered[parent.productId]?.watches ?? []) {
+      if (config.watches.some((x) => x.productId === saved.productId)) continue;
+      const { stores: _old, ...rest } = saved;
+      config.watches.push({ ...rest, ...(parent.stores ? { stores: parent.stores } : {}), autoCart: parent.keywords!.autoCart ?? false });
     }
   }
   journal({
@@ -1025,6 +1029,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         entry.seen.push(l.productId);
         entry.watches.push(watch);
         config.watches.push(watch);
+        if (watch.stores && storeLocation) storeWatches.push(watch); // in-store from the next store check
         byUrl.set(watch.pdpUrl, [...(byUrl.get(watch.pdpUrl) ?? []), watch]);
         latest.set(watch.pdpUrl, col);
         for (const x of skus) state[x.shortSku] = { available: x.available, inventory: x.inventory }; // already announced

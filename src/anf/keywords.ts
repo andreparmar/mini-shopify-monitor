@@ -93,6 +93,7 @@ export function watchForListing(parent: AnfWatch, listing: SearchListing, col: A
     kicId: cw?.kicId || listing.kicId,
     imageUrl: cw?.imageUrl,
     discord: parent.discord,
+    ...(parent.stores ? { stores: parent.stores } : {}), // same stores as the watch that found it
     autoCart,
     foundBy: parent.name,
   };

@@ -837,6 +837,10 @@ test("keyword search: a found listing is watched for the owner's sizes (length o
   assert.equal(watch.autoCart, false, "found items never auto-cart unless asked");
   assert.equal(watch.foundBy, parent.name);
   assert.deepEqual(watch.discord, ["HOME_ALONE"]);
+  // In-store: same stores as the watch that found it.
+  const stores = { radiusMiles: 55, storeNumbers: ["10974"], storeNames: { "10974": "Brandon Exchange" } };
+  assert.deepEqual(watchForListing({ ...parent, stores }, listing, col, false).watch.stores, stores);
+  assert.equal(watchForListing({ ...parent, stores: undefined }, listing, col, false).watch.stores, undefined);
   // A product with no lengths (e.g. a hoodie): the size alone decides.
   const noLen = { ...col, skus: col.skus.map((s) => ({ ...s, length: null })) };
   const r2 = watchForListing(parent, listing, noLen, false);
