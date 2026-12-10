@@ -8,31 +8,6 @@
     "intervalSeconds": 45,
     "watches": [
       {
-        "name": "New England Patriots Muscle Tank",
-        "pdpUrl": "https://www.abercrombie.com/shop/us/p/new-england-patriots-muscle-tank-63313991?seq=10",
-        "productId": "63313991",
-        "sizes": [
-          "L"
-        ],
-        "lengths": [
-          "Regular"
-        ],
-        "color": "cream-patriots",
-        "collectionId": "707730",
-        "shortSkus": [
-          "672707332"
-        ],
-        "sizeLabels": [
-          "L Regular"
-        ],
-        "discord": [
-          "HOME_ALONE"
-        ],
-        "keywords": {
-          "search": "new england"
-        }
-      },
-      {
         "name": "Home Alone Crew Sweatshirt",
         "pdpUrl": "https://www.abercrombie.com/shop/us/p/home-alone-crew-sweatshirt-64218819?seq=01",
         "productId": "64219319",
