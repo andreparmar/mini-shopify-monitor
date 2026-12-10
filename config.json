@@ -8,48 +8,6 @@
     "intervalSeconds": 45,
     "watches": [
       {
-        "name": "Home Alone Crew Sweatshirt",
-        "pdpUrl": "https://www.abercrombie.com/shop/us/p/nyc-taxi-crew-sweatshirt-63899391?seq=02",
-        "productId": "63900086",
-        "sizes": [
-          "L"
-        ],
-        "lengths": [
-          "Regular"
-        ],
-        "collectionId": "718691",
-        "shortSkus": [
-          "669193115"
-        ],
-        "sizeLabels": [
-          "L Regular"
-        ],
-        "stores": {
-          "radiusMiles": 55,
-          "storeNumbers": [
-            "10974",
-            "11409",
-            "11419"
-          ],
-          "storeNames": {
-            "10974": "Brandon Exchange",
-            "11409": "International Plaza, Tampa",
-            "11419": "Mall at Millenia, Orlando"
-          }
-        },
-        "discord": [
-          "HOME_ALONE"
-        ],
-        "autoCart": true,
-        "color": "Black",
-        "kicId": "KIC_122-6782-01837-906",
-        "imageUrl": "https://img.abercrombie.com/is/image/anf/KIC_122-6782-01837-906_prod1.jpg?policy=product-large",
-        "keywords": {
-          "search": "home alone",
-          "autoCart": true
-        }
-      },
-      {
         "name": "New England Patriots Muscle Tank",
         "pdpUrl": "https://www.abercrombie.com/shop/us/p/new-england-patriots-muscle-tank-63313991?seq=10",
         "productId": "63313991",
@@ -69,7 +27,49 @@
         ],
         "discord": [
           "HOME_ALONE"
-        ]
+        ],
+        "keywords": {
+          "search": "new england"
+        }
+      },
+      {
+        "name": "Home Alone Crew Sweatshirt",
+        "pdpUrl": "https://www.abercrombie.com/shop/us/p/home-alone-crew-sweatshirt-64218819?seq=01",
+        "productId": "64219319",
+        "sizes": [
+          "L",
+          "XL"
+        ],
+        "lengths": [
+          "Regular"
+        ],
+        "color": "heather gray",
+        "collectionId": "728608",
+        "shortSkus": [
+          "678823941",
+          "678823916"
+        ],
+        "sizeLabels": [
+          "L Regular",
+          "XL Regular"
+        ],
+        "stores": {
+          "radiusMiles": 55,
+          "storeNumbers": [
+            "10974",
+            "11409",
+            "11419"
+          ],
+          "storeNames": {
+            "10974": "Brandon Exchange",
+            "11409": "International Plaza, Tampa",
+            "11419": "Mall at Millenia, Orlando"
+          }
+        },
+        "discord": [
+          "HOME_ALONE_NEW"
+        ],
+        "autoCart": true
       }
     ],
     "discordUsername": "Abercrombie & Fitch",
