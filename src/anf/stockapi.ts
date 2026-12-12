@@ -105,12 +105,16 @@ export async function fetchCollectionsBatch(client: AnfClient, items: BatchItem[
   return parseBatchResponse(json, items);
 }
 
+// A&F answered, but has no such product group (collectionApiSuccess=false): the group was
+// retired or the product was moved to another one. The monitor looks the product up again.
+export class AnfCollectionGoneError extends AnfParseError {}
+
 // Validates an API reply. Anything incomplete throws, so the caller never reads a bad
 // reply as "sold out" or "item gone".
 function collectionFromResponse(json: any): any {
   if (json?.errors?.length) throw new AnfParseError(`stock API error: ${json.errors[0]?.message ?? "unknown"}`);
   const res = json?.data?.collection;
-  if (!res || res.collectionApiSuccess === false) throw new AnfParseError("stock API reported collectionApiSuccess=false");
+  if (!res || res.collectionApiSuccess === false) throw new AnfCollectionGoneError("stock API reported collectionApiSuccess=false");
   if (!res.collection || !Array.isArray(res.collection.skus) || res.collection.skus.length === 0) {
     throw new AnfParseError("stock API returned no SKUs");
   }

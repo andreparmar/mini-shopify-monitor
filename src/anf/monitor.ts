@@ -6,7 +6,7 @@ import {
 import { ago, buildSnapshotEmbed, dueSlot, stats, type CheckKind, type WatchStockLine } from "./stats";
 import { AnfBlockedError, AnfClient } from "./http";
 import { parsePdp, watchCovers, withGridPosition, type HiddenColorwayLookup } from "./parse";
-import { BATCH_MAX, fetchCollection, fetchCollectionsBatch } from "./stockapi";
+import { AnfCollectionGoneError, BATCH_MAX, fetchCollection, fetchCollectionsBatch } from "./stockapi";
 import { record as journal } from "./journal";
 import { matchesKeywords, searchListings, watchForListing, type SearchListing } from "./keywords";
 import { searchStoreStock, type AnfStoreStock } from "./stores";
@@ -17,6 +17,8 @@ const STATE_NAME = "anf";
 const STORE_STATE_NAME = "anf-stores";
 const DISCOVERED_STATE_NAME = "anf-discovered"; // items the keyword search found
 const LEVELS_STATE_NAME = "anf-levels"; // productId → shortSku → units, for stock-change pings
+const MOVED_STATE_NAME = "anf-collections"; // productId → collection id A&F moved it to
+const RELOCATE_EVERY_MS = 10 * 60_000; // how often to look up a product A&F seems to have moved
 const UNLISTED_STATE_NAME = "anf-unlisted"; // watches A&F has taken off the site, and since when
 const KEYWORD_RANGE: [number, number] = [240, 420]; // keyword search every 4–7 min (new listings, not stock)
 type DiscoveredMap = Record<string, { seen: string[]; watches: AnfWatch[]; initialized: boolean }>; // by owning watch's productId
@@ -172,8 +174,14 @@ async function safeHealthAlert(title: string, body: string): Promise<void> {
 
 // Tracks consecutive failures + backoff for one endpoint and sends blocked/recovered
 // notices exactly once per outage.
+// While checks keep failing, remind again this often — one alert at the start of a long
+// outage is too easy to miss (2026-12-11: 29 h blind after a single 4:31 AM alert).
+export const STILL_FAILING_REMIND_MS = 3 * 60 * 60_000;
+
 export class Health {
   private failures = new Map<string, number>();
+  private failingSince = new Map<string, number>();
+  private lastReminder = new Map<string, number>();
   private pausedUntil = new Map<string, number>();
   // Pace multiplier after a block: right after one clears, checks run RAMP_START× slower,
   // easing back to normal over ~7 clean checks. Snapping straight back to full speed is
@@ -199,6 +207,7 @@ export class Health {
   async failed(key: string, err: unknown, client: AnfClient, label = key): Promise<void> {
     const n = (this.failures.get(key) ?? 0) + 1;
     this.failures.set(key, n);
+    if (n === 1) this.failingSince.set(key, Date.now());
     const blocked = err instanceof AnfBlockedError;
     if (blocked) this.blockedThisTick = true;
     stats.checkFailed(this.what as CheckKind, blocked);
@@ -216,6 +225,14 @@ export class Health {
         `A&F ${this.what} checks failing — ${label}`,
         `${n} ${this.what} checks in a row failed for ${label} — its alerts are paused until it recovers.\n${(err as Error).message}`
       );
+      this.lastReminder.set(key, Date.now());
+    } else if (n > FAILURES_BEFORE_HEALTH_ALERT && Date.now() - (this.lastReminder.get(key) ?? 0) >= STILL_FAILING_REMIND_MS) {
+      const hours = (Date.now() - (this.failingSince.get(key) ?? Date.now())) / 3_600_000;
+      await safeHealthAlert(
+        `STILL failing: A&F ${this.what} checks — ${label}`,
+        `Not working for ${hours < 1 ? `${Math.round(hours * 60)} min` : `${hours.toFixed(1)} h`} (${n} checks in a row) — no alerts for it until this is fixed.\n${(err as Error).message}`
+      );
+      this.lastReminder.set(key, Date.now());
     }
   }
 
@@ -226,6 +243,8 @@ export class Health {
       await safeHealthAlert(`A&F ${this.what} checks recovered`, `${this.what} checks are working again — alerts resumed.`);
     }
     this.failures.set(key, 0);
+    this.failingSince.delete(key);
+    this.lastReminder.delete(key);
     this.pausedUntil.delete(key);
   }
 }
@@ -672,6 +691,41 @@ export async function runAnf(config: AnfConfig): Promise<void> {
   const collectionIdFor = (url: string, watches: AnfWatch[]) =>
     watches.find((w) => w.collectionId)?.collectionId ?? pageMeta.get(url)?.col.collectionId;
 
+  // A&F sometimes moves a product into a different product group (same product id and SKUs,
+  // new collection id) — the old group then answers "no such collection" or simply no longer
+  // has it. Find the product again through A&F's search and follow it, instead of going blind.
+  // Seen live 2026-12-11: Home Alone (64219319) moved 728608 → 718691.
+  const moved = loadState<Record<string, string>>(MOVED_STATE_NAME);
+  for (const w of config.watches) if (moved[w.productId]) w.collectionId = moved[w.productId];
+  const lastRelocate = new Map<string, number>(); // productId → last lookup
+  const relocate = async (watches: AnfWatch[], url: string): Promise<string | null> => {
+    const w = watches[0];
+    if (Date.now() - (lastRelocate.get(w.productId) ?? 0) < RELOCATE_EVERY_MS) return null;
+    lastRelocate.set(w.productId, Date.now());
+    const current = collectionIdFor(url, watches);
+    const terms = [...new Set([w.keywords?.search, w.name].filter((t): t is string => !!t && t.trim().length >= 3))];
+    for (const term of terms) {
+      let found: SearchListing | undefined;
+      try {
+        found = (await searchListings(client, term)).find((l) => l.productId === w.productId);
+      } catch (err) {
+        console.warn(`[anf][online] couldn't look ${w.name} up in A&F's search (${(err as Error).message.split("\n")[0]})`);
+        return null;
+      }
+      if (!found) continue;
+      if (found.collectionId === current) return null; // still where we look: nothing to follow
+      for (const x of config.watches) if (x.productId === w.productId) x.collectionId = found.collectionId;
+      moved[w.productId] = found.collectionId;
+      saveState(MOVED_STATE_NAME, moved);
+      pageMeta.delete(url);
+      console.log(`[anf][online] A&F moved ${w.name} to another product group (${current} → ${found.collectionId}) — following it`);
+      await safeHealthAlert(`A&F moved ${w.name}`, `A&F put it in a different product group on its site (${current} → ${found.collectionId}). The monitor found it and is checking it there now. Nothing to do.`);
+      return found.collectionId;
+    }
+    console.warn(`[anf][online] ${w.name} isn't in A&F's search under "${terms.join('" or "')}" — can't tell where it moved; trying again in ${RELOCATE_EVERY_MS / 60_000} min`);
+    return null;
+  };
+
   const onlineTick = async () => {
     const tickStart = Date.now();
     const ts = new Date(tickStart).toISOString();
@@ -757,11 +811,15 @@ export async function runAnf(config: AnfConfig): Promise<void> {
               // Stock, sizes, prices, names and photos — all from A&F's backend API (~7 KB,
               // live, never CDN-cached). Hidden colorways' details come from the watch.
               const hidden = hiddenFromWatches(watches, meta?.col);
-              const readApi = () => fetchCollection(client, collectionId, watches[0].productId, url, hidden);
+              const readApi = (cid = collectionId) => fetchCollection(client, cid, watches[0].productId, url, hidden);
               const t0 = Date.now();
               // A one-off error gets one quick retry before it counts. A block is never retried.
               collection = await readApi().catch(async (apiErr) => {
                 if (apiErr instanceof AnfBlockedError) throw apiErr;
+                if (apiErr instanceof AnfCollectionGoneError) {
+                  const newId = await relocate(watches, url); // A&F moved it: follow it
+                  if (newId) return readApi(newId);
+                }
                 console.warn(`[anf][online] stock API hiccup (${(apiErr as Error).message}) — retrying once`);
                 await sleep(jitter(3000));
                 return readApi();
@@ -807,8 +865,14 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         for (const s of ev.newlyAvailable) restockSkus.add(s.shortSku);
 
         if (ev.matching.length === 0) {
-          // A&F took it off the site (not in the reply at all). That isn't an outage: keep
-          // checking at full pace — re-listing is exactly the moment to catch — and say so once.
+          // Not in its product group's reply. First: did A&F just move it to another group?
+          // (looked up in A&F's search, at most every 10 min) → follow it from the next round.
+          if (await relocate(watches, url)) {
+            console.log(`[anf][${ts}] online ${watch.name} — found in another product group; checking it there from the next round`);
+            continue;
+          }
+          // Otherwise A&F took it off the site. That isn't an outage: keep checking at full
+          // pace — re-listing is exactly the moment to catch — and say so once.
           const since = unlistedSince.get(key) ?? Date.now();
           if (!unlistedSince.has(key)) {
             unlistedSince.set(key, since);

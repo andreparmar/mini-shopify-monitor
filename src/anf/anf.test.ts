@@ -888,3 +888,15 @@ test("stock change: any size's unit count moving is a change; the first look onl
   assert.match(d.embeds[0].description, /^STOCK CHANGE · Heather Gray · \$85\nM Regular 12 → 11/);
   assert.equal(d.embeds[0].color, 0xf39c12);
 });
+
+import { AnfCollectionGoneError, parseBatchResponse as parseBatch2 } from "./stockapi";
+import { parseCollectionResponse as parseCol2 } from "./stockapi";
+
+test("a product group A&F no longer has (collectionApiSuccess=false) is its own error, so the monitor looks the product up again", () => {
+  const gone = { data: { collection: { collectionApiSuccess: false, collection: null } } };
+  assert.throws(() => parseCol2(gone, "728608", "64219319", () => undefined), AnfCollectionGoneError);
+  const r = parseBatch2({ data: { c0: { collectionApiSuccess: false, collection: null } } }, [{ key: "u", collectionId: "728608", productId: "64219319", hidden: () => undefined }]);
+  assert.ok(r.get("u")?.err instanceof AnfCollectionGoneError);
+  // Any other bad reply is NOT treated as a move.
+  assert.throws(() => parseCol2({ data: { collection: { collectionApiSuccess: true, collection: { skus: [] } } } }, "1", "2", () => undefined), (e: Error) => !(e instanceof AnfCollectionGoneError));
+});
