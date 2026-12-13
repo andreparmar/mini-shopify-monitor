@@ -900,3 +900,103 @@ test("a product group A&F no longer has (collectionApiSuccess=false) is its own 
   // Any other bad reply is NOT treated as a move.
   assert.throws(() => parseCol2({ data: { collection: { collectionApiSuccess: true, collection: { skus: [] } } } }, "1", "2", () => undefined), (e: Error) => !(e instanceof AnfCollectionGoneError));
 });
+
+import { bagPercent, bestPrice, buildCategoryQuery, findDeals, huntCovers, money, parseDealListing, parseDealPage, percentOff, sizesInStock, type DealListing } from "./deals";
+import { buildAnfDealMessage, type AnfDealItem } from "../notifier";
+
+test("deal hunter: reads A&F's catalog prices, incl. clearance + extra % off in bag and app prices", () => {
+  assert.equal(money("Was $35, now $17.50"), 35);
+  assert.equal(money("$1,299.50"), 1299.5);
+  assert.equal(money(null), null);
+  assert.equal(bagPercent("Extra 15% Off In Bag"), 15);
+  assert.equal(bagPercent("extra 25% off in bag"), 25);
+  assert.equal(bagPercent("Free shipping"), 0);
+
+  // Real shapes from the live API (2026-12-12).
+  const clearance = parseDealListing({
+    id: "62606384", name: "Poplin Pull-On  Short", departmentName: "men's", collection: "700001", kic: "KIC_123-1", productPageUrl: "/shop/us/p/poplin-62606384?seq=01",
+    price: { description: "Was $55, now $12.97", originalPrice: "$55", discountPrice: "$12.97", discountText: "Clearance", priceFlag: "clearance", variant: "discount" },
+    memberPrice: null, promoMessaging: { type: "tiered", message: "Extra 15% Off In Bag" },
+  })!;
+  assert.equal(clearance.name, "Poplin Pull-On Short");
+  assert.equal(clearance.pdpUrl, "https://www.abercrombie.com/shop/us/p/poplin-62606384?seq=01");
+  assert.deepEqual([clearance.original, clearance.sale, clearance.member, clearance.bagPct, clearance.flag], [55, 12.97, null, 15, "clearance"]);
+  assert.deepEqual(bestPrice(clearance), { price: 11.02, how: "clearance $12.97 + extra 15% off in bag" });
+  assert.equal(percentOff(11.02, 55), 80);
+
+  const regular = parseDealListing({
+    id: "64162888", name: "French Rib Half-Zip", departmentName: "men's", collection: "1", kic: "KIC_1", productPageUrl: "/shop/us/p/x",
+    price: { description: "$55", originalPrice: "$55", discountPrice: null, priceFlag: "regular", variant: "original" },
+    memberPrice: { description: "$46.75", discountText: "Price In App", variant: "member" }, promoMessaging: { type: null, message: null },
+  })!;
+  assert.deepEqual(bestPrice(regular), { price: 46.75, how: "Price In App" }, "the app price counts when it's the lowest");
+
+  const page = parseDealPage({ data: { category: { name: "Clearance", pagination: { totalPages: 17 }, products: [{ id: "1" }, { id: "2", collection: "3", productPageUrl: "/p", price: { originalPrice: "$10" } }] } } }, "category");
+  assert.equal(page.totalPages, 17);
+  assert.equal(page.listings.length, 1, "incomplete products are skipped");
+  assert.throws(() => parseDealPage({ errors: [{ message: "nope" }] }, "category"), /no product list: nope/);
+  assert.match(buildCategoryQuery("12204", 90), /categoryId: "12204".*sort: "pricelow2high", start: "90"/);
+});
+
+test("deal hunter: what counts as a deal, a drop, a price error — and nothing twice", () => {
+  const L = (id: string, original: number, sale: number | null, extra: Partial<DealListing> = {}): DealListing => ({
+    productId: id, name: `Item ${id}`, collectionId: "1", kicId: "KIC_1", pdpUrl: "https://x/p", department: "men's", kids: false,
+    original, sale, member: null, memberLabel: null, flag: sale ? "clearance" : "regular", bagPct: 0, promo: null, ...extra,
+  });
+  const hunt = { name: "Men's", categories: ["12204"], minPercentOff: 60 };
+  const now = 1_000_000_000;
+  const listings = [L("a", 50, 15), L("b", 50, 30), L("c", 100, 10), L("d", 50, 2.5), L("e", 60, 20, { bagPct: 15 })];
+
+  // No memory: everything at the threshold is new; 90% off / under $3 look like price errors.
+  const fresh = findDeals(hunt, listings, {}, now);
+  assert.deepEqual(fresh.map((c) => [c.listing.productId, c.kind, c.pct]), [["d", "PRICE ERROR", 95], ["c", "PRICE ERROR", 90], ["e", "NEW DEAL", 72], ["a", "NEW DEAL", 70]]);
+
+  // Already told you at that price → silent. A further markdown → PRICE DROP.
+  const mem = { a: { price: 15, low: 15, seen: now, alerted: 15 }, e: { price: 17, low: 17, seen: now, alerted: 17 } };
+  const later = findDeals(hunt, [L("a", 50, 15), L("e", 60, 15, { bagPct: 15 })], mem, now);
+  assert.deepEqual(later.map((c) => [c.listing.productId, c.kind, c.was]), [["e", "PRICE DROP", 17]]);
+  assert.equal(later[0].price, 12.75);
+
+  // A price halving between scans is flagged even below the % threshold.
+  const halved = findDeals({ ...hunt, minPercentOff: 90 }, [L("b", 50, 14)], { b: { price: 30, low: 30, seen: now } }, now);
+  assert.equal(halved[0].kind, "PRICE ERROR");
+
+  // Your size wasn't in stock at this price: not re-checked for 6 h.
+  const miss = { a: { price: 15, low: 15, seen: now, sizeMiss: { price: 15, at: now - 60_000 } } };
+  assert.equal(findDeals(hunt, [L("a", 50, 15)], miss, now).length, 0);
+  assert.equal(findDeals(hunt, [L("a", 50, 15)], miss, now + 7 * 3600_000).length, 1);
+
+  // maxPrice catches cheap items under the % threshold; include/exclude/departments filter.
+  assert.equal(findDeals({ ...hunt, maxPrice: 31 }, [L("b", 50, 30)], {}, now).length, 1);
+  assert.equal(huntCovers({ ...hunt, include: ["hoodie"] }, L("x", 1, null, { name: "Essential Hoodie" })), true);
+  assert.equal(huntCovers({ ...hunt, exclude: ["hoodie"] }, L("x", 1, null, { name: "Essential Hoodie" })), false);
+  assert.equal(huntCovers({ name: "s", search: "hoodie", departments: ["men's"] }, L("x", 1, null, { department: "girls" })), false);
+  assert.equal(huntCovers({ name: "s", search: "hoodie" }, L("x", 1, null, { kids: true })), false, "a bare search skips kids");
+});
+
+test("deal hunter: only your sizes in stock count, and the push reads clearly", () => {
+  const sku = (size: string, length: string | null, inventory: number): AnfSku => ({
+    shortSku: `${size}${length}`, productId: "p1", size, length, label: `${size} X ${length}`, inventory, inventoryStatus: "", available: inventory > 0,
+    orderNote: null, price: "$12.97", originalPrice: "$55", memberPrice: null, memberLabel: null,
+  });
+  const col = { colorways: [], skus: [sku("L", "Regular", 4), sku("L", "Tall", 9), sku("M", "Regular", 0), sku("XL", "Regular", 0)] } as any;
+  assert.deepEqual(sizesInStock({ name: "h", sizes: ["L"], lengths: ["Regular"] }, "p1", col).map((s) => s.shortSku), ["LRegular"]);
+  assert.deepEqual(sizesInStock({ name: "h", sizes: ["M"] }, "p1", col), []);
+  assert.equal(sizesInStock({ name: "h" }, "p1", col).length, 2, "no sizes set = any size in stock");
+
+  const item: AnfDealItem = {
+    kind: "PRICE DROP", name: "Essential Short", color: "navy", pdpUrl: "https://www.abercrombie.com/shop/us/p/x", collectionId: "700001", kicId: "KIC_123-1",
+    imageUrl: "https://img/x.jpg", price: 11.02, original: 50, pct: 78, how: "clearance $12.97 + extra 15% off in bag", was: 14.97, lowest: true, sizes: ["L Regular ×4"],
+  };
+  const one = buildAnfDealMessage("Men's", [item]);
+  assert.equal(one.title, "📉 PRICE DROP · Essential Short — $11.02");
+  assert.equal(one.message, "Navy\n78% off $50 · clearance $12.97 + extra 15% off in bag · was $14.97 · lowest yet\nIn stock: L Regular ×4");
+  assert.equal(one.priority, 4);
+  assert.ok(one.click?.startsWith("https://abercrombie.app.link?"));
+  const err = buildAnfDealMessage("Men's", [{ ...item, kind: "PRICE ERROR", price: 2.5, pct: 95 }]);
+  assert.equal(err.title, "🚨 POSSIBLE PRICE ERROR · Essential Short — $2.50");
+  assert.equal(err.priority, 5);
+  const many = buildAnfDealMessage("Men's", Array.from({ length: 11 }, () => item));
+  assert.equal(many.title, "💸 11 deals · Men's");
+  assert.match(many.message, /…and 3 more$/);
+});

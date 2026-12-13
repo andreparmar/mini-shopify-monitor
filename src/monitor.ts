@@ -2,6 +2,7 @@ import { loadState, saveState } from "./state";
 import { HTTP_TIMEOUT_MS, sendRestockAlert } from "./notifier";
 import { loadConfig } from "./config";
 import { runAnf } from "./anf/monitor";
+import { runAnfDeals } from "./anf/deals";
 import { loadCheckoutDetailsFromEnv, resolveCartLinksConfig } from "./cartLinks";
 import type {
   CheckoutDetails,
@@ -255,6 +256,7 @@ async function main() {
   await Promise.all([
     ...config.stores.map((store) => runStore(config, store, checkoutDetails)),
     ...(config.anf && anfWatches > 0 ? [runAnf(config.anf)] : []),
+    ...(config.anf?.deals?.length ? [runAnfDeals(config.anf)] : []),
   ]);
 }
 

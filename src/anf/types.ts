@@ -123,6 +123,23 @@ export interface AnfConfig {
   report?: { times: string[]; timezone: string; discord: string[] };
   discordUsername?: string; // bot name shown in Discord (default "Abercrombie & Fitch")
   discordAvatarUrl?: string; // bot avatar — use a PERMANENT image link
+  // Deal hunter: scan whole categories / searches for the best prices (see deals.ts).
+  deals?: AnfDealHunt[];
+  dealIntervalRangeMinutes?: [number, number]; // a scan every [min, max] minutes (default 20–30)
+}
+
+export interface AnfDealHunt {
+  name: string; // "Men's"
+  categories?: string[]; // A&F category ids: 12202 men's, 12204 men's clearance, 12835 men's new arrivals
+  search?: string; // and/or a search term ("hoodie")
+  departments?: string[]; // e.g. ["men's"] — search results also have women's / kids
+  sizes?: string[]; // only deals with one of these in stock, e.g. ["L"] (unset = any size)
+  lengths?: string[]; // e.g. ["Regular"] (only for products that have lengths)
+  minPercentOff?: number; // alert at this % off or more (default 60), using the lowest price you can pay
+  maxPrice?: number; // …or at/under this price
+  include?: string[]; // name must contain one of these (e.g. ["hoodie", "sweater"])
+  exclude?: string[]; // never these (e.g. ["tank", "sock"])
+  discord?: string[]; // Discord webhook labels for deal alerts
 }
 
 export interface AnfSkuState {

@@ -1,0 +1,401 @@
+// A&F deal hunter: scans whole categories (e.g. all men's + men's clearance) or a search
+// term and alerts on the best prices: new clearance/sale entries, markdowns, possible price
+// errors, and new "extra % off in bag" promos, only when your size is actually in stock.
+//
+// Data: A&F's catalog API (the `category` / `searchResults` queries its own category and
+// search pages use; verified live 2026-12-12). One request = 90 products with list price,
+// sale/clearance price, app/member price and the in-bag promo text. Each deal is confirmed
+// against the live stock API (exact price + your size in stock) before it's announced.
+//
+// Pacing: a scan is ~20 requests per category spaced 4–8 s apart, every 20–30 min by default.
+// Light next to a shopper browsing, and it never touches the restock monitor's own requests.
+
+import { AnfBlockedError, AnfClient } from "./http";
+import { AnfParseError } from "./parse";
+import { fetchCollectionsBatch, BATCH_MAX } from "./stockapi";
+import { Health, Pacer, jitter, safeHealthAlert, sleep } from "./monitor";
+import { record as journal } from "./journal";
+import { loadState, saveState } from "../state";
+import { sendAnfDealAlert, type AnfDealItem } from "../notifier";
+import type { AnfCollection, AnfConfig, AnfDealHunt, AnfSku } from "./types";
+
+const CATALOG_BFF =
+  "/api/bff/catalog?catalogId=10901&storeId=10051&langId=-1&brand=anf&store=a-us&currency=USD&country=US&urlRoot=/shop/us&storePreview=false&aemContentAuthoring=0";
+const ORIGIN = "https://www.abercrombie.com";
+const ROWS = 90; // the API's page size (bigger asks still return 90)
+const MAX_PAGES = 30; // per category/search — a runaway guard (men's is ~19)
+const MAX_CONFIRMS = 40; // deals confirmed against the stock API per scan (5 requests)
+const SIZE_RECHECK_MS = 6 * 60 * 60_000; // a deal missing your size is looked at again after this
+const FORGET_AFTER_MS = 30 * 24 * 60 * 60_000; // drop products not seen for a month
+const DEFAULT_MIN_PCT = 60;
+const DEFAULT_RANGE_MIN: [number, number] = [20, 30];
+const STATE_NAME = "anf-deals";
+
+// ── Listing data ─────────────────────────────────────────────────────────────
+
+export interface DealListing {
+  productId: string;
+  name: string;
+  collectionId: string;
+  kicId: string;
+  pdpUrl: string; // absolute
+  department: string; // "men's", "women's", "boys", "girls", …
+  kids: boolean;
+  original: number | null; // list price
+  sale: number | null; // marked-down price (sale / promotion / clearance)
+  member: number | null; // A&F app / member price, when it's lower
+  memberLabel: string | null; // "Price In App", "Black Friday Price", …
+  flag: string; // "regular" | "promotion" | "clearance"
+  bagPct: number; // extra % off taken in the bag (0 = none)
+  promo: string | null; // A&F's promo line, e.g. "Extra 15% Off In Bag"
+}
+
+// "$1,299.50" / "Was $35, now $17.50" (first amount) → number.
+export function money(s: unknown): number | null {
+  const m = String(s ?? "").match(/\$\s*([\d,]+(?:\.\d+)?)/) ?? String(s ?? "").match(/^\s*([\d,]+(?:\.\d+)?)\s*$/);
+  return m ? Number(m[1].replace(/,/g, "")) : null;
+}
+
+export function bagPercent(promo: string | null | undefined): number {
+  const m = /extra\s+(\d{1,2})\s*%\s*off\s+in\s+bag/i.exec(promo ?? "");
+  return m ? Number(m[1]) : 0;
+}
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+// The lowest price you can actually pay, and how you get it.
+export function bestPrice(l: Pick<DealListing, "original" | "sale" | "member" | "memberLabel" | "bagPct" | "flag">): { price: number; how: string } | null {
+  const base = l.sale ?? l.original;
+  if (base === null) return null;
+  const afterBag = l.bagPct ? round2(base * (1 - l.bagPct / 100)) : base;
+  if (l.member !== null && l.member < afterBag) return { price: l.member, how: l.memberLabel || "app price" };
+  if (l.bagPct) return { price: afterBag, how: `${l.flag === "clearance" ? "clearance" : "sale"} ${fmt(base)} + extra ${l.bagPct}% off in bag` };
+  return { price: base, how: l.sale !== null ? (l.flag === "clearance" ? "clearance" : "sale") : "regular price" };
+}
+
+export const fmt = (n: number) => `$${Number.isInteger(n) ? n : n.toFixed(2)}`;
+
+export function percentOff(price: number, original: number | null): number {
+  return original && original > 0 ? Math.max(0, Math.round((1 - price / original) * 100)) : 0;
+}
+
+const PRODUCT_FIELDS =
+  "id name departmentName collection kic productPageUrl price { description originalPrice discountPrice discountText priceFlag variant } memberPrice { description discountText variant } promoMessaging { type message }";
+
+// Sorted cheapest-first: if a scan is ever cut short, the best prices were already read.
+export function buildCategoryQuery(categoryId: string, start: number): string {
+  return `query CategoryDeals { category(categoryId: ${JSON.stringify(categoryId)}, facet: [], filter: "", grouped: false, includeDisplayAfterSoldOut: false, kicIds: "", requestSocialProofData: false, rows: "${ROWS}", seqSlot: "1", sort: "pricelow2high", start: "${start}") { categoryId name productTotalCount pagination { totalPages } products { ${PRODUCT_FIELDS} } } }`;
+}
+
+export function buildDealSearchQuery(term: string, start: number): string {
+  return `query SearchDeals { searchResults(countryFulfillmentStore: "", departmentId: "", facet: [], filter: "", initialSearchTerm: "", productId: "", rows: "${ROWS}", searchTerm: ${JSON.stringify(term)}, sort: "pricelow2high", start: "${start}") { productTotalCount pagination { totalPages } products { ${PRODUCT_FIELDS} } } }`;
+}
+
+export function parseDealListing(p: any): DealListing | null {
+  if (!p?.id || !p?.collection || !p?.productPageUrl) return null;
+  const url = String(p.productPageUrl);
+  const memberIsMember = p.memberPrice && (p.memberPrice.variant ?? "member") === "member";
+  const promo = p.promoMessaging?.message ? String(p.promoMessaging.message) : null;
+  return {
+    productId: String(p.id),
+    name: String(p.name ?? "").replace(/\s+/g, " ").trim(),
+    collectionId: String(p.collection),
+    kicId: String(p.kic ?? ""),
+    pdpUrl: url.startsWith("http") ? url : `${ORIGIN}${url}`,
+    department: String(p.departmentName ?? "").toLowerCase(),
+    kids: /\/kids\//i.test(url),
+    original: money(p.price?.originalPrice) ?? money(p.price?.description),
+    sale: p.price?.discountPrice ? money(p.price.discountPrice) : null,
+    member: memberIsMember ? money(p.memberPrice.description) : null,
+    memberLabel: memberIsMember ? (p.memberPrice.discountText ?? null) : null,
+    flag: String(p.price?.priceFlag ?? "regular"),
+    bagPct: bagPercent(promo),
+    promo,
+  };
+}
+
+export function parseDealPage(json: any, root: "category" | "searchResults"): { name: string; totalPages: number; listings: DealListing[] } {
+  const r = json?.data?.[root];
+  if (!r || !Array.isArray(r.products)) {
+    throw new AnfParseError(`${root} reply had no product list${json?.errors?.length ? `: ${json.errors[0]?.message}` : ""}`);
+  }
+  return {
+    name: String(r.name ?? ""),
+    totalPages: Math.max(1, Number(r.pagination?.totalPages) || 1),
+    listings: r.products.map(parseDealListing).filter((l: DealListing | null): l is DealListing => l !== null),
+  };
+}
+
+// ── Which listings are deals ─────────────────────────────────────────────────
+
+export function huntCovers(hunt: AnfDealHunt, l: DealListing): boolean {
+  if (hunt.departments?.length && !hunt.departments.some((d) => l.department === d.toLowerCase())) return false;
+  if (!hunt.departments?.length && l.kids && !(hunt.categories?.length)) return false; // a bare search skips kids
+  const name = l.name.toLowerCase();
+  if (hunt.include?.length && !hunt.include.some((w) => name.includes(w.toLowerCase()))) return false;
+  if (hunt.exclude?.some((w) => name.includes(w.toLowerCase()))) return false;
+  return true;
+}
+
+export type DealKind = "PRICE ERROR" | "PRICE DROP" | "NEW DEAL" | "DEAL";
+
+export interface DealMemory {
+  price: number; // best price at the last scan
+  low: number; // lowest best price ever seen
+  seen: number; // last scan it was in
+  alerted?: number; // price you were last told about
+  sizeMiss?: { price: number; at: number }; // your size wasn't in stock at this price
+}
+
+export interface DealCandidate {
+  listing: DealListing;
+  price: number;
+  how: string;
+  pct: number;
+  kind: DealKind;
+  was: number | null; // previous scan's price, when it dropped
+  lowest: boolean; // lowest price this hunt has ever seen for it
+}
+
+const KIND_RANK: Record<DealKind, number> = { "PRICE ERROR": 0, "PRICE DROP": 1, "NEW DEAL": 2, DEAL: 3 };
+
+// Pure: the deals worth confirming this scan. `memory` is this hunt's product memory.
+export function findDeals(hunt: AnfDealHunt, listings: DealListing[], memory: Record<string, DealMemory>, now = Date.now()): DealCandidate[] {
+  const minPct = hunt.minPercentOff ?? DEFAULT_MIN_PCT;
+  const out: DealCandidate[] = [];
+  for (const l of listings) {
+    const best = bestPrice(l);
+    if (!best) continue;
+    const { price, how } = best;
+    const pct = percentOff(price, l.original);
+    const prev = memory[l.productId];
+    // A price error looks like: 85%+ off, under $3, or the price halving between two scans.
+    const errorish = pct >= 85 || price < 3 || (prev !== undefined && price <= prev.price * 0.5);
+    const qualifies = pct >= minPct || (hunt.maxPrice !== undefined && price <= hunt.maxPrice);
+    if (!qualifies && !errorish) continue;
+    if (prev?.alerted !== undefined && price >= prev.alerted * 0.97) continue; // already told you at this price
+    if (prev?.sizeMiss && prev.sizeMiss.price === price && now - prev.sizeMiss.at < SIZE_RECHECK_MS) continue;
+    const dropped = prev !== undefined && price < prev.price * 0.97;
+    out.push({
+      listing: l,
+      price,
+      how,
+      pct,
+      kind: errorish ? "PRICE ERROR" : prev === undefined ? "NEW DEAL" : dropped ? "PRICE DROP" : "DEAL",
+      was: dropped ? prev.price : null,
+      lowest: prev === undefined || price < prev.low,
+    });
+  }
+  return out.sort((a, b) => KIND_RANK[a.kind] - KIND_RANK[b.kind] || b.pct - a.pct || a.price - b.price);
+}
+
+// Your sizes of one product that are in stock (any size when the hunt names none).
+export function sizesInStock(hunt: AnfDealHunt, productId: string, col: AnfCollection): AnfSku[] {
+  const own = col.skus.filter((s) => s.productId === productId && s.available);
+  const sizes = (hunt.sizes ?? []).map((s) => s.toUpperCase());
+  const lengths = hunt.lengths ?? [];
+  const hasLengths = col.skus.some((s) => s.productId === productId && s.length);
+  return own.filter(
+    (s) => (sizes.length === 0 || sizes.includes(s.size.toUpperCase())) && (!hasLengths || lengths.length === 0 || (s.length !== null && lengths.includes(s.length)))
+  );
+}
+
+// ── Runner ───────────────────────────────────────────────────────────────────
+
+interface HuntState {
+  products: Record<string, DealMemory>;
+  initialized: boolean;
+}
+interface DealsState {
+  hunts: Record<string, HuntState>;
+  promos: Record<string, number>; // promo text (lowercase) → last seen
+  promosInitialized?: boolean;
+}
+
+export async function runAnfDeals(config: AnfConfig): Promise<void> {
+  const hunts = config.deals ?? [];
+  if (hunts.length === 0) return;
+  const client = new AnfClient(); // its own session; the restock monitor's is untouched
+  const health = new Health("deal hunt");
+  const state = loadState<DealsState>(STATE_NAME);
+  state.hunts ??= {};
+  state.promos ??= {};
+  const range = config.dealIntervalRangeMinutes ?? DEFAULT_RANGE_MIN;
+  const pacer = new Pacer(range[0] * 60, range[1] * 60);
+  console.log(`[anf][deals] Starting — ${hunts.length} hunt(s), a scan every ${range[0]}–${range[1]} min: ${hunts.map(describeHunt).join(" · ")}`);
+
+  const fetchAll = async (src: { kind: "category" | "search"; id: string }, first: boolean): Promise<DealListing[]> => {
+    const referer = src.kind === "category" ? `${ORIGIN}/shop/us/mens` : `${ORIGIN}/shop/us/search?searchTerm=${encodeURIComponent(src.id)}`;
+    const root = src.kind === "category" ? "category" : "searchResults";
+    const all: DealListing[] = [];
+    let total = 1;
+    for (let page = 0; page < Math.min(total, MAX_PAGES); page++) {
+      if (!first || page > 0) await sleep(jitter(6000, 0.33)); // 4–8 s between pages
+      const query = src.kind === "category" ? buildCategoryQuery(src.id, page * ROWS) : buildDealSearchQuery(src.id, page * ROWS);
+      const opName = src.kind === "category" ? "CategoryDeals" : "SearchDeals";
+      const res = parseDealPage(await client.postJson(CATALOG_BFF, { operationName: opName, variables: {}, query }, referer, opName), root);
+      total = res.totalPages;
+      all.push(...res.listings);
+    }
+    return all;
+  };
+
+  const scanHunt = async (hunt: AnfDealHunt, isFirstHunt: boolean): Promise<void> => {
+    const t0 = Date.now();
+    const sources = [
+      ...(hunt.categories ?? []).map((id) => ({ kind: "category" as const, id })),
+      ...(hunt.search ? [{ kind: "search" as const, id: hunt.search }] : []),
+    ];
+    const byId = new Map<string, DealListing>();
+    let first = isFirstHunt;
+    for (const src of sources) {
+      for (const l of await fetchAll(src, first)) if (!byId.has(l.productId)) byId.set(l.productId, l);
+      first = false;
+    }
+    const listings = [...byId.values()].filter((l) => huntCovers(hunt, l));
+    const hs = (state.hunts[hunt.name] ??= { products: {}, initialized: false });
+    const now = Date.now();
+
+    // New "extra % off in bag" style promos, site-wide (once per promo; again if it returns after 2 days).
+    const promosNow = new Map<string, { text: string; count: number }>();
+    for (const l of byId.values()) {
+      if (!l.promo) continue;
+      const k = l.promo.toLowerCase();
+      promosNow.set(k, { text: l.promo, count: (promosNow.get(k)?.count ?? 0) + 1 });
+    }
+    for (const [k, { text, count }] of promosNow) {
+      const last = state.promos[k];
+      if (state.promosInitialized && (last === undefined || now - last > 2 * 24 * 60 * 60_000)) {
+        console.log(`[anf][deals] NEW PROMO "${text}" on ${count} item(s)`);
+        journal({ t: now, k: "alert", kind: "NEW PROMO", name: text, sizes: [`${count} items`] });
+        await safeHealthAlert(`🏷️ New A&F promo: ${text}`, `Showing on ${count} item(s) in "${hunt.name}". Deal alerts already count it in the price you'd pay.`);
+      }
+      state.promos[k] = now;
+    }
+    state.promosInitialized = true;
+
+    const candidates = hs.initialized ? findDeals(hunt, listings, hs.products, now) : [];
+    const firstRunBest = hs.initialized ? [] : findDeals(hunt, listings, {}, now);
+
+    // Confirm the top deals against the live stock API: exact price, and your size in stock.
+    const toConfirm = (hs.initialized ? candidates : firstRunBest).slice(0, MAX_CONFIRMS);
+    const confirmed: Array<{ c: DealCandidate; skus: AnfSku[]; col: AnfCollection }> = [];
+    for (let i = 0; i < toConfirm.length; i += BATCH_MAX) {
+      const chunk = toConfirm.slice(i, i + BATCH_MAX);
+      await sleep(jitter(5000, 0.33));
+      const res = await fetchCollectionsBatch(
+        client,
+        chunk.map((c) => ({ key: c.listing.productId, collectionId: c.listing.collectionId, productId: c.listing.productId, hidden: () => undefined })),
+        chunk[0].listing.pdpUrl
+      );
+      for (const c of chunk) {
+        const col = res.get(c.listing.productId)?.col;
+        if (!col) continue; // unreadable now — it's still a candidate next scan
+        const skus = sizesInStock(hunt, c.listing.productId, col);
+        const mem = (hs.products[c.listing.productId] ??= { price: c.price, low: c.price, seen: now });
+        if (skus.length === 0) {
+          mem.sizeMiss = { price: c.price, at: now };
+          continue;
+        }
+        // The stock API's own price for these sizes (+ the in-bag promo): never announce a price A&F won't charge.
+        const live = Math.min(...skus.map((s) => money(s.price) ?? Infinity));
+        const livePrice = Number.isFinite(live) ? (c.listing.bagPct ? round2(live * (1 - c.listing.bagPct / 100)) : live) : c.price;
+        if (livePrice > c.price * 1.03 && !(c.listing.member !== null && c.listing.member <= c.price)) {
+          console.log(`[anf][deals] ${c.listing.name}: list said ${fmt(c.price)}, stock API says ${fmt(livePrice)} — skipped`);
+          continue;
+        }
+        confirmed.push({ c, skus, col });
+      }
+    }
+
+    // Remember every listing's price (after the candidates were judged against the old ones).
+    for (const l of listings) {
+      const best = bestPrice(l);
+      if (!best) continue;
+      const mem = hs.products[l.productId];
+      hs.products[l.productId] = { ...mem, price: best.price, low: Math.min(mem?.low ?? best.price, best.price), seen: now };
+    }
+    for (const [id, m] of Object.entries(hs.products)) if (now - m.seen > FORGET_AFTER_MS) delete hs.products[id];
+
+    const items: AnfDealItem[] = confirmed.map(({ c, skus, col }) => {
+      const cw = col.colorways.find((x) => x.productId === c.listing.productId);
+      return {
+        kind: hs.initialized ? c.kind : "DEAL",
+        name: cw?.name || c.listing.name,
+        color: cw?.color ?? "",
+        pdpUrl: c.listing.pdpUrl,
+        collectionId: c.listing.collectionId,
+        kicId: cw?.kicId || c.listing.kicId,
+        imageUrl: cw?.imageUrl || (c.listing.kicId ? `https://img.abercrombie.com/is/image/anf/${c.listing.kicId}_prod1.jpg?policy=product-large` : ""),
+        price: c.price,
+        original: c.listing.original,
+        pct: c.pct,
+        how: c.how,
+        was: c.was,
+        lowest: hs.initialized && c.lowest && c.was !== null,
+        sizes: skus.map((s) => `${s.length ? `${s.size} ${s.length}` : s.size} ×${s.inventory}`),
+      };
+    });
+
+    if (items.length) {
+      const top = hs.initialized ? items : items.sort((a, b) => b.pct - a.pct).slice(0, 10);
+      try {
+        await sendAnfDealAlert(hunt.name, top, !hs.initialized, hunt.discord?.length ? { labels: hunt.discord, username: config.discordUsername, avatarUrl: config.discordAvatarUrl } : undefined);
+        for (const it of top) journal({ t: Date.now(), k: "alert", kind: it.kind, name: it.name, sizes: [`${fmt(it.price)} (${it.pct}% off)`, ...it.sizes] });
+        for (const { c } of confirmed) hs.products[c.listing.productId].alerted = c.price;
+      } catch (err) {
+        console.error(`[anf][ERROR] deal alert failed for "${hunt.name}" — retrying next scan:`, err);
+      }
+    }
+    if (!hs.initialized) {
+      // First scan: everything already on sale is the baseline — from now on only NEW deals,
+      // markdowns and price errors alert (no flood of what's been sitting in clearance).
+      for (const c of firstRunBest) hs.products[c.listing.productId].alerted ??= c.price;
+      hs.initialized = true;
+    }
+    saveState(STATE_NAME, state);
+    console.log(
+      `[anf][deals] "${hunt.name}": ${listings.length} products in ${Math.round((Date.now() - t0) / 1000)}s · ${(hs.initialized ? candidates : firstRunBest).length} deal(s) at your threshold · ${toConfirm.length} checked for your size · ${items.length} sent`
+    );
+  };
+
+  const tick = async () => {
+    let firstHunt = true;
+    for (const hunt of hunts) {
+      if (health.paused(hunt.name)) continue;
+      try {
+        await scanHunt(hunt, firstHunt);
+        await health.ok(hunt.name);
+      } catch (err) {
+        await health.failed(hunt.name, err, client, `deal hunt "${hunt.name}"`);
+        if (err instanceof AnfBlockedError) break; // a block: stop this round, back off
+      }
+      firstHunt = false;
+    }
+  };
+
+  await sleep(jitter(90_000)); // let the restock monitor settle first
+  for (;;) {
+    try {
+      await tick();
+    } catch (err) {
+      console.error("[anf][ERROR] deal hunt crashed:", err);
+    }
+    await sleep(pacer.nextMs());
+  }
+}
+
+export function describeHunt(h: AnfDealHunt): string {
+  const where = [...(h.categories ?? []).map((c) => CATEGORY_NAMES[c] ?? `category ${c}`), ...(h.search ? [`search "${h.search}"`] : [])].join(" + ");
+  const rule = [`${h.minPercentOff ?? DEFAULT_MIN_PCT}%+ off`, ...(h.maxPrice !== undefined ? [`or ≤ ${fmt(h.maxPrice)}`] : [])].join(" ");
+  const sizes = h.sizes?.length ? ` in ${h.sizes.join("/")}${h.lengths?.length ? ` ${h.lengths.join("/")}` : ""}` : " any size";
+  return `${h.name}: ${where}, ${rule}${sizes}`;
+}
+
+// Known A&F category ids (from the live site, 2026-12-12).
+export const CATEGORY_NAMES: Record<string, string> = {
+  "12202": "men's",
+  "12204": "men's clearance",
+  "12835": "men's new arrivals",
+  "6570709": "men's tops",
+};

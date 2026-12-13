@@ -607,6 +607,122 @@ export async function sendAnfStockChangeAlert(colorway: AnfColorway, changes: An
   }
 }
 
+// ── Deal hunter ──────────────────────────────────────────────────────────────
+//
+//   💸 PRICE DROP · Essential Short — $11.02
+//   78% off $50 · clearance $12.97 + extra 15% off in bag · was $14.97 · lowest yet
+//   Your size: L Regular ×23
+// Several deals from one scan go in one push (best first); a possible price error is loud.
+export interface AnfDealItem {
+  kind: "PRICE ERROR" | "PRICE DROP" | "NEW DEAL" | "DEAL";
+  name: string;
+  color: string;
+  pdpUrl: string;
+  collectionId: string;
+  kicId: string;
+  imageUrl: string;
+  price: number;
+  original: number | null;
+  pct: number;
+  how: string;
+  was: number | null;
+  lowest: boolean;
+  sizes: string[]; // "L Regular ×23"
+}
+
+const DEALS_PER_PUSH = 8; // ntfy messages stay readable (and under its 4 KB limit)
+const dealMoney = (n: number) => `$${Number.isInteger(n) ? n : n.toFixed(2)}`;
+const DEAL_ICON: Record<AnfDealItem["kind"], string> = { "PRICE ERROR": "🚨", "PRICE DROP": "📉", "NEW DEAL": "🆕", DEAL: "💸" };
+const DEAL_COLOR: Record<AnfDealItem["kind"], number> = { "PRICE ERROR": 0xe74c3c, "PRICE DROP": 0x2ecc71, "NEW DEAL": 0x1abc9c, DEAL: 0xf1c40f };
+
+export function describeDeal(d: AnfDealItem): string[] {
+  const off = d.original && d.pct ? `${d.pct}% off ${dealMoney(d.original)}` : "";
+  return [
+    [off, d.how, d.was !== null ? `was ${dealMoney(d.was)}` : "", d.lowest ? "lowest yet" : ""].filter(Boolean).join(" · "),
+    `In stock: ${d.sizes.join(", ")}`,
+  ];
+}
+
+const dealAppLink = (d: AnfDealItem) => anfAppLink({ collectionId: d.collectionId, kicId: d.kicId, pdpUrl: d.pdpUrl, imageUrl: d.imageUrl, name: d.name });
+
+export function buildAnfDealMessage(huntName: string, deals: AnfDealItem[], firstScan = false): Omit<NtfyJsonMessage, "topic"> {
+  const top = deals[0];
+  const error = deals.some((d) => d.kind === "PRICE ERROR");
+  const title = firstScan
+    ? `💸 Deal hunt on · ${huntName}: best ${deals.length} right now`
+    : deals.length === 1
+      ? `${DEAL_ICON[top.kind]} ${top.kind === "PRICE ERROR" ? "POSSIBLE PRICE ERROR" : top.kind} · ${top.name} — ${dealMoney(top.price)}`
+      : `${error ? "🚨" : "💸"} ${deals.length} deals · ${huntName}${error ? " (incl. a possible price error)" : ""}`;
+  const lines =
+    deals.length === 1
+      ? [titleCase(top.color), ...describeDeal(top)].filter(Boolean)
+      : [
+          ...deals.slice(0, DEALS_PER_PUSH).flatMap((d) => [`${DEAL_ICON[d.kind]} ${d.name}${d.color ? ` (${titleCase(d.color)})` : ""} — ${dealMoney(d.price)}`, ...describeDeal(d).map((l) => `   ${l}`)]),
+          ...(deals.length > DEALS_PER_PUSH ? [`…and ${deals.length - DEALS_PER_PUSH} more`] : []),
+        ];
+  const link = dealAppLink(top);
+  const msg: Omit<NtfyJsonMessage, "topic"> = {
+    title,
+    message: [...lines, ...(top.kind === "PRICE ERROR" ? ["", "Price errors get fixed (or orders cancelled) fast — check out right away if you want it."] : [])].join("\n"),
+    priority: error ? 5 : firstScan ? 3 : 4,
+    tags: [error ? "rotating_light" : "moneybag"],
+    click: link,
+    actions: [
+      { action: "view", label: deals.length === 1 ? "A&F App" : "Top deal in app", url: link },
+      { action: "view", label: "View Product", url: top.pdpUrl.replace(/^https:/, "http:") },
+    ],
+  };
+  if (top.imageUrl) {
+    msg.attach = top.imageUrl;
+    msg.filename = `${slugify(top.name)}.jpg`;
+  }
+  return msg;
+}
+
+export function buildAnfDealDiscordPayload(huntName: string, deals: AnfDealItem[], opts: { username?: string; avatarUrl?: string }, now = new Date()): Record<string, unknown> {
+  return {
+    username: (opts.username || "Abercrombie & Fitch").slice(0, 80),
+    ...(opts.avatarUrl ? { avatar_url: opts.avatarUrl } : {}),
+    allowed_mentions: { parse: [] },
+    embeds: deals.slice(0, 10).map((d) => ({
+      author: { name: `A&F deal hunt · ${huntName}`.slice(0, 256) },
+      title: `${DEAL_ICON[d.kind]} ${d.name} — ${dealMoney(d.price)}`.slice(0, 256),
+      url: dealAppLink(d),
+      description: [`**${d.kind === "PRICE ERROR" ? "POSSIBLE PRICE ERROR" : d.kind}**${d.color ? ` · ${titleCase(d.color)}` : ""}`, ...describeDeal(d)].join("\n").slice(0, 4096),
+      color: DEAL_COLOR[d.kind],
+      ...(d.imageUrl ? { thumbnail: { url: d.imageUrl } } : {}),
+      footer: { text: `Abercrombie & Fitch Deal Hunter${d.kicId ? ` · #${d.kicId.replace(/^KIC_/, "")}` : ""}` },
+      timestamp: now.toISOString(),
+    })),
+  };
+}
+
+export async function sendAnfDealAlert(
+  huntName: string,
+  deals: AnfDealItem[],
+  firstScan: boolean,
+  discord?: { labels: string[]; username?: string; avatarUrl?: string }
+): Promise<void> {
+  const msg = buildAnfDealMessage(huntName, deals, firstScan);
+  await publishJson(msg); // throws → the deal isn't marked as sent and the next scan retries
+  stats.alert("DEAL");
+  console.log(`[anf][SENT] ${msg.title} — ${deals.map((d) => `${d.name} ${dealMoney(d.price)}`).join(", ")}`);
+  if (!discord?.labels.length) return;
+  const payload = buildAnfDealDiscordPayload(huntName, deals, discord);
+  void Promise.all(
+    discord.labels.map(async (label) => {
+      const hook = discordWebhookFor(label);
+      if (!hook) return console.error(`[anf][ERROR] DISCORD_WEBHOOK_${label} is not set — deal alerts for it are skipped`);
+      try {
+        await postDiscord(hook, payload);
+        console.log(`[anf][DISCORD SENT] ${label} — ${deals.length} deal(s)`);
+      } catch (err) {
+        console.error(`[anf][ERROR] Discord ${label} failed: ${(err as Error).message}`);
+      }
+    })
+  );
+}
+
 // Monitor-health notices (blocked / recovered / watched item missing), so a monitor
 // that silently stopped seeing the site never looks like "still sold out".
 export async function sendAnfHealthAlert(title: string, body: string): Promise<void> {

@@ -543,6 +543,135 @@ def edit_anf_stock_changes(config):
     print(f"  ✓ {format_anf_watch(watches[i])}")
     print("  Deploy (push → Fly) to apply it.")
 
+# ── Deal hunter (whole categories / searches → best prices in your size) ──────
+
+ANF_DEAL_CATEGORIES = [("Men's — everything full price + sale", "12202"), ("Men's clearance", "12204"), ("Men's new arrivals", "12835")]
+
+def _words(text):
+    return [w.strip() for w in (text or "").split(",") if w.strip()]
+
+def format_anf_hunt(h):
+    names = dict((cid, label.split(" —")[0]) for label, cid in ANF_DEAL_CATEGORIES)
+    where = [names.get(c, f"category {c}") for c in h.get("categories", [])] + ([f'search "{h["search"]}"'] if h.get("search") else [])
+    rule = f"{h.get('minPercentOff', 60)}%+ off" + (f" or ≤ ${h['maxPrice']:g}" if h.get("maxPrice") is not None else "")
+    sizes = f"{'/'.join(h['sizes'])}{(' ' + '/'.join(h['lengths'])) if h.get('lengths') else ''}" if h.get("sizes") else "any size"
+    extra = (f"  only: {', '.join(h['include'])}" if h.get("include") else "") + (f"  never: {', '.join(h['exclude'])}" if h.get("exclude") else "")
+    discord = f"  + Discord: {', '.join(h['discord'])}" if h.get("discord") else ""
+    return f"{h['name']}  [{' + '.join(where)} · {rule} · {sizes}]{extra}{discord}"
+
+def ask_anf_hunt(current=None):
+    cur = current or {}
+    name = questionary.text("Name for this hunt:", default=cur.get("name", "Men's deals")).ask()
+    if not name:
+        return None
+    cats = questionary.checkbox(
+        "Scan which A&F sections?",
+        choices=[questionary.Choice(label, value=cid, checked=cid in cur.get("categories", ["12202", "12204"])) for label, cid in ANF_DEAL_CATEGORIES],
+    ).ask()
+    if cats is None:
+        return None
+    search = questionary.text("Also a search term? (e.g. hoodie — blank = none):", default=cur.get("search", "")).ask()
+    if search is None:
+        return None
+    if not cats and not search.strip():
+        print("  Pick at least one section or a search term.")
+        return None
+    hunt = {"name": name.strip(), **({"categories": cats} if cats else {}), **({"search": search.strip()} if search.strip() else {})}
+    if search.strip():
+        dept = questionary.select("Search results from which department?", choices=["men's", "women's", "any (kids skipped)"],
+                                  default=(cur.get("departments") or ["men's"])[0] if cur.get("departments") else "men's").ask()
+        if dept is None:
+            return None
+        if dept != "any (kids skipped)":
+            hunt["departments"] = [dept]
+    print("  Sizes: tops use S/M/L/XL…, bottoms use waist sizes (e.g. 32) — list both if you want both.")
+    sizes = questionary.text("Your sizes (comma-separated; blank = any size in stock):", default=", ".join(cur.get("sizes", ["L"]))).ask()
+    if sizes is None:
+        return None
+    if _words(sizes):
+        hunt["sizes"] = _words(sizes)
+        lengths = questionary.text("Lengths (e.g. Regular, or 32 for jeans; blank = any):", default=", ".join(cur.get("lengths", ["Regular"]))).ask()
+        if lengths is None:
+            return None
+        if _words(lengths):
+            hunt["lengths"] = _words(lengths)
+    pct = questionary.text("Alert at what % off or more? (vs the original price, after app price / extra % in bag):",
+                           default=str(cur.get("minPercentOff", 60)), validate=lambda v: v.isdigit() and 0 <= int(v) <= 100 or "0-100").ask()
+    if pct is None:
+        return None
+    hunt["minPercentOff"] = int(pct)
+    maxp = questionary.text("…or anything at/under this price ($, blank = no):", default=str(cur.get("maxPrice", "")),
+                            validate=lambda v: v.strip() == "" or v.replace(".", "", 1).isdigit() or "a number like 15").ask()
+    if maxp is None:
+        return None
+    if maxp.strip():
+        hunt["maxPrice"] = float(maxp)
+    inc = questionary.text("Only items named… (comma-separated, e.g. hoodie, sweater; blank = everything):", default=", ".join(cur.get("include", []))).ask()
+    exc = questionary.text("Never items named… (e.g. tank, sock; blank = none):", default=", ".join(cur.get("exclude", []))).ask()
+    if inc is None or exc is None:
+        return None
+    if _words(inc):
+        hunt["include"] = _words(inc)
+    if _words(exc):
+        hunt["exclude"] = _words(exc)
+    picked = pick_anf_discord(cur.get("discord", []))
+    if picked:
+        hunt["discord"] = picked
+    return hunt
+
+def edit_anf_deals(config):
+    """Deal hunter: scans whole sections for new deals, markdowns and possible price errors in your size."""
+    anf = anf_config(config)
+    while True:
+        hunts = anf.get("deals", [])
+        print("\n  Deal hunts" + (f" (a scan every {anf.get('dealIntervalRangeMinutes', [20, 30])[0]}–{anf.get('dealIntervalRangeMinutes', [20, 30])[1]} min):" if hunts else ": none yet"))
+        for h in hunts:
+            print(f"    • {format_anf_hunt(h)}")
+        action = questionary.select("Deal hunter:", choices=["Add hunt", "Edit hunt", "Remove hunt", "Scan speed", "← Back"]).ask()
+        if not action or action == "← Back":
+            return
+        if action == "Add hunt":
+            h = ask_anf_hunt()
+            if not h:
+                continue
+            if any(x["name"] == h["name"] for x in hunts):
+                print("  A hunt with that name already exists.")
+                continue
+            anf["deals"] = hunts + [h]
+        elif action in ("Edit hunt", "Remove hunt"):
+            if not hunts:
+                print("  No hunts yet.")
+                continue
+            i = questionary.select("Which hunt?", choices=[questionary.Choice(format_anf_hunt(h), value=n) for n, h in enumerate(hunts)] + ["← Back"]).ask()
+            if i is None or i == "← Back":
+                continue
+            if action == "Remove hunt":
+                if not questionary.confirm(f"Remove {hunts[i]['name']}?", default=False).ask():
+                    continue
+                hunts.pop(i)
+                if hunts:
+                    anf["deals"] = hunts
+                else:
+                    anf.pop("deals", None)
+            else:
+                h = ask_anf_hunt(hunts[i])
+                if not h:
+                    continue
+                hunts[i] = h
+                anf["deals"] = hunts
+        elif action == "Scan speed":
+            r = anf.get("dealIntervalRangeMinutes", [20, 30])
+            lo = questionary.text("Shortest wait between scans (minutes, ≥ 10):", default=str(r[0]), validate=lambda v: v.isdigit() and int(v) >= 10 or "at least 10").ask()
+            hi = questionary.text("Longest wait (minutes):", default=str(r[1]), validate=lambda v: v.isdigit() and int(v) <= 240 or "at most 240").ask()
+            if lo is None or hi is None:
+                continue
+            if int(hi) <= int(lo):
+                print("  Longest must be more than shortest.")
+                continue
+            anf["dealIntervalRangeMinutes"] = [int(lo), int(hi)]
+        save_config(config)
+        print("  ✓ Saved. Deploy (push → Fly) to apply it.")
+
 def edit_anf_keywords(config):
     """Keyword search: catch the item if A&F re-lists it as a new product (new id / SKUs)."""
     watches = anf_config(config)["watches"]
@@ -675,7 +804,7 @@ def anf_menu(config):
         action = questionary.select(
             "Action:",
             choices=["What happened? (monitor report)", "Add watch", "In-store stores for a watch", "Discord webhooks for a watch",
-                     "Auto-cart for a watch", "Stock-change pings for a watch", "Keyword search for a watch", "Remove watch", "Online check speed", "In-store check speed", "Discord name & avatar",
+                     "Auto-cart for a watch", "Stock-change pings for a watch", "Keyword search for a watch", "Deal hunter (best prices in your size)", "Remove watch", "Online check speed", "In-store check speed", "Discord name & avatar",
                      "A&F account (auto-cart sign-in)", "← Back"],
         ).ask()
         if not action or action == "← Back":
@@ -696,6 +825,8 @@ def anf_menu(config):
             edit_anf_stock_changes(config)
         elif action == "Keyword search for a watch":
             edit_anf_keywords(config)
+        elif action.startswith("Deal hunter"):
+            edit_anf_deals(config)
         elif action.startswith("A&F account"):
             edit_anf_account(config)
         elif action == "Remove watch":

@@ -41,12 +41,12 @@ export function backoffMs(consecutiveFailures: number, retryAfterSec: number | n
   return Math.max(exp, serverAsked);
 }
 
-function sleep(ms: number): Promise<void> {
+export function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
 // Randomized spacing (±25%) so checks never land on a fixed, machine-like rhythm.
-function jitter(ms: number, spread = 0.25): number {
+export function jitter(ms: number, spread = 0.25): number {
   return Math.round(ms * (1 - spread + Math.random() * spread * 2));
 }
 
@@ -162,7 +162,7 @@ export function watchKey(w: AnfWatch): string {
   return `${w.productId}|${(w.shortSkus ?? []).join(",")}|${w.sizes.join(",")}|${w.lengths.join(",")}`;
 }
 
-async function safeHealthAlert(title: string, body: string): Promise<void> {
+export async function safeHealthAlert(title: string, body: string): Promise<void> {
   try {
     await sendAnfHealthAlert(title, body);
     stats.healthPush();
@@ -172,12 +172,12 @@ async function safeHealthAlert(title: string, body: string): Promise<void> {
   }
 }
 
-// Tracks consecutive failures + backoff for one endpoint and sends blocked/recovered
-// notices exactly once per outage.
 // While checks keep failing, remind again this often — one alert at the start of a long
 // outage is too easy to miss (2026-12-11: 29 h blind after a single 4:31 AM alert).
 export const STILL_FAILING_REMIND_MS = 3 * 60 * 60_000;
 
+// Tracks consecutive failures + backoff for one endpoint: a notice when it starts failing,
+// a reminder every few hours while it keeps failing, and one when it recovers.
 export class Health {
   private failures = new Map<string, number>();
   private failingSince = new Map<string, number>();

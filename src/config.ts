@@ -16,6 +16,31 @@ function validateCartLinks(cartLinks: CartLinksConfig | undefined, context: stri
   }
 }
 
+function validateDeals(anf: AnfConfig): void {
+  if (anf.deals === undefined) return;
+  if (!Array.isArray(anf.deals)) throw new Error("anf.deals must be a list of deal hunts");
+  const names = new Set<string>();
+  const strList = (v: unknown) => v === undefined || (Array.isArray(v) && v.every((x) => typeof x === "string" && x.trim() !== ""));
+  for (const h of anf.deals) {
+    const label = `anf.deals "${h?.name}"`;
+    if (!h || typeof h.name !== "string" || !h.name.trim()) throw new Error("every anf.deals hunt needs a name");
+    if (names.has(h.name)) throw new Error(`${label}: two hunts have this name`);
+    names.add(h.name);
+    if (!(h.categories?.length || h.search)) throw new Error(`${label}: give categories (e.g. ["12204"]) and/or a search term`);
+    if (h.categories !== undefined && (!Array.isArray(h.categories) || h.categories.some((c) => !/^\d+$/.test(c)))) throw new Error(`${label}: categories must be numeric A&F category ids`);
+    if (h.search !== undefined && (typeof h.search !== "string" || h.search.trim().length < 2)) throw new Error(`${label}: search must be at least 2 characters`);
+    for (const f of ["departments", "sizes", "lengths", "include", "exclude", "discord"] as const) {
+      if (!strList(h[f])) throw new Error(`${label}: ${f} must be a list of words`);
+    }
+    if (h.minPercentOff !== undefined && !(Number.isFinite(h.minPercentOff) && h.minPercentOff >= 0 && h.minPercentOff <= 100)) throw new Error(`${label}: minPercentOff must be 0-100`);
+    if (h.maxPrice !== undefined && !(Number.isFinite(h.maxPrice) && h.maxPrice > 0)) throw new Error(`${label}: maxPrice must be a dollar amount`);
+  }
+  const r = anf.dealIntervalRangeMinutes;
+  if (r !== undefined && !(Array.isArray(r) && r.length === 2 && r[0] >= 10 && r[1] > r[0] && r[1] <= 240)) {
+    throw new Error("anf.dealIntervalRangeMinutes must be [min, max] minutes, at least 10 (keeps the scan gentle on A&F)");
+  }
+}
+
 function validateAnf(anf: AnfConfig | undefined): void {
   if (!anf) return;
   if (!Number.isFinite(anf.intervalSeconds) || anf.intervalSeconds < 20) {
@@ -47,6 +72,7 @@ function validateAnf(anf: AnfConfig | undefined): void {
     }
   }
   checkRange(anf.intervalRangeSeconds, "intervalRangeSeconds", 20);
+  validateDeals(anf);
   checkRange(anf.storeIntervalRangeSeconds, "storeIntervalRangeSeconds", 60);
   if (anf.cacheBust !== undefined && typeof anf.cacheBust !== "boolean") {
     throw new Error("anf.cacheBust must be a boolean");
@@ -103,8 +129,8 @@ export function loadConfig(): MonitorConfig {
 
   if (!Array.isArray(config.stores)) config.stores = [];
   validateAnf(config.anf);
-  if (config.stores.length === 0 && !(config.anf && config.anf.watches.length > 0)) {
-    throw new Error("config.json must have at least one store in 'stores' or one A&F watch in 'anf.watches'");
+  if (config.stores.length === 0 && !(config.anf && (config.anf.watches.length > 0 || (config.anf.deals?.length ?? 0) > 0))) {
+    throw new Error("config.json must have at least one store in 'stores', one A&F watch in 'anf.watches', or one deal hunt in 'anf.deals'");
   }
 
   validateCartLinks(config.cartLinks, "config.json");

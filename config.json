@@ -69,6 +69,22 @@
       "discord": [
         "HOME_ALONE"
       ]
-    }
+    },
+    "deals": [
+      {
+        "name": "Men's deals",
+        "categories": [
+          "12202",
+          "12204"
+        ],
+        "sizes": [
+          "L"
+        ],
+        "lengths": [
+          "Regular"
+        ],
+        "minPercentOff": 60
+      }
+    ]
   }
 }
