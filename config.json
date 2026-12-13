@@ -72,19 +72,54 @@
     },
     "deals": [
       {
-        "name": "Men's deals",
+        "name": "Men's Deals - new",
         "categories": [
           "12202",
-          "12204"
+          "12204",
+          "12835"
         ],
         "sizes": [
-          "L"
+          "L",
+          "XL",
+          "32",
+          "33"
         ],
         "lengths": [
-          "Regular"
+          "Regular",
+          "32",
+          "31",
+          "30"
         ],
-        "minPercentOff": 60
+        "minPercentOff": 60,
+        "exclude": [
+          "sock",
+          "underwear",
+          "brief",
+          "boxer",
+          "belt",
+          "shoes",
+          "loafer",
+          "slipper",
+          "sandal",
+          "sneaker",
+          "boot",
+          "slide",
+          "beanie",
+          "scarf",
+          "glove",
+          "bag",
+          "wallet",
+          "cologne",
+          "fragrance"
+        ],
+        "discord": [
+          "PRICE_DEALS"
+        ]
       }
+    ],
+    "dealIntervalRangeMinutes": [
+      20,
+      30
     ]
   }
 }
