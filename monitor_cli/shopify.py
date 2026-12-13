@@ -1,14 +1,11 @@
 """Shopify side of the CLI: stores, targets, catalog discovery, cart links, shipping info."""
 import json
 import re
-import subprocess
 import urllib.request
 from collections import Counter
 
-from cli_parts.common import (
-    CONFIG_PATH, ENV_PATH, REPO_ROOT, load_config, questionary, read_env_file, save_config, sync_env_to_server,
-    unset_server_secrets, write_env_file,
-)
+from .store import read_env_file, save_config, sync_env_to_server, unset_server_secrets, write_env_file
+from .ui import questionary
 
 
 # ── Target helpers ────────────────────────────────────────────────────────────

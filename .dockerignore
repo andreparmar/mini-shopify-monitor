@@ -7,7 +7,7 @@ dist
 .git
 .github
 .claude
-cli_parts
+monitor_cli
 cli.py
 __pycache__
 *.jsonl
