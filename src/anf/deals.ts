@@ -30,6 +30,8 @@ const FORGET_AFTER_MS = 30 * 24 * 60 * 60_000; // drop products not seen for a m
 const DEFAULT_MIN_PCT = 60;
 const DEFAULT_RANGE_MIN: [number, number] = [20, 30];
 const STATE_NAME = "anf-deals";
+const FIRST_SCAN_MAX = 10; // a new hunt's first scan announces only the best 10 already on sale
+const SEND_GAP_MS = 1500; // between individual deal pushes
 
 // ── Listing data ─────────────────────────────────────────────────────────────
 
@@ -318,9 +320,10 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
     }
     for (const [id, m] of Object.entries(hs.products)) if (now - m.seen > FORGET_AFTER_MS) delete hs.products[id];
 
-    const items: AnfDealItem[] = confirmed.map(({ c, skus, col }) => {
+    const items: Array<AnfDealItem & { productId: string }> = confirmed.map(({ c, skus, col }) => {
       const cw = col.colorways.find((x) => x.productId === c.listing.productId);
       return {
+        productId: c.listing.productId,
         kind: hs.initialized ? c.kind : "DEAL",
         name: cw?.name || c.listing.name,
         color: cw?.color ?? "",
@@ -338,14 +341,20 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
       };
     });
 
-    if (items.length) {
-      const top = hs.initialized ? items : items.sort((a, b) => b.pct - a.pct).slice(0, 10);
+    // One push (and one Discord message) per deal, best first. Each is marked sent on its
+    // own, so a failed send is retried next scan without repeating the ones that went out.
+    const discord = hunt.discord?.length ? { labels: hunt.discord, username: config.discordUsername, avatarUrl: config.discordAvatarUrl } : undefined;
+    const toSend = hs.initialized ? items : [...items].sort((a, b) => b.pct - a.pct).slice(0, FIRST_SCAN_MAX);
+    let sent = 0;
+    for (const it of toSend) {
+      if (sent > 0) await sleep(SEND_GAP_MS); // ntfy + Discord rate limits
       try {
-        await sendAnfDealAlert(hunt.name, top, !hs.initialized, hunt.discord?.length ? { labels: hunt.discord, username: config.discordUsername, avatarUrl: config.discordAvatarUrl } : undefined);
-        for (const it of top) journal({ t: Date.now(), k: "alert", kind: it.kind, name: it.name, sizes: [`${fmt(it.price)} (${it.pct}% off)`, ...it.sizes] });
-        for (const { c } of confirmed) hs.products[c.listing.productId].alerted = c.price;
+        await sendAnfDealAlert(hunt.name, [it], !hs.initialized, discord);
+        hs.products[it.productId].alerted = it.price;
+        journal({ t: Date.now(), k: "alert", kind: it.kind, name: it.name, sizes: [`${fmt(it.price)} (${it.pct}% off)`, ...it.sizes] });
+        sent++;
       } catch (err) {
-        console.error(`[anf][ERROR] deal alert failed for "${hunt.name}" — retrying next scan:`, err);
+        console.error(`[anf][ERROR] deal alert failed for ${it.name} — retrying next scan:`, err);
       }
     }
     if (!hs.initialized) {
@@ -356,7 +365,7 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
     }
     saveState(STATE_NAME, state);
     console.log(
-      `[anf][deals] "${hunt.name}": ${listings.length} products in ${Math.round((Date.now() - t0) / 1000)}s · ${atThreshold} deal(s) at your threshold · ${toConfirm.length} checked for your size · ${items.length} sent`
+      `[anf][deals] "${hunt.name}": ${listings.length} products in ${Math.round((Date.now() - t0) / 1000)}s · ${atThreshold} deal(s) at your threshold · ${toConfirm.length} checked for your size · ${sent} sent`
     );
   };
 

@@ -990,13 +990,13 @@ test("deal hunter: only your sizes in stock count, and the push reads clearly", 
   };
   const one = buildAnfDealMessage("Men's", [item]);
   assert.equal(one.title, "📉 PRICE DROP · Essential Short — $11.02");
-  assert.equal(one.message, "Navy\n78% off $50 · clearance $12.97 + extra 15% off in bag · was $14.97 · lowest yet\nIn stock: L Regular ×4");
+  assert.equal(one.message, "Navy\n78% off $50 · clearance $12.97 + extra 15% off in bag · was $14.97 · lowest yet\nIn stock: L Regular ×4\nHunt: Men's");
   assert.equal(one.priority, 4);
   assert.ok(one.click?.startsWith("https://abercrombie.app.link?"));
   const err = buildAnfDealMessage("Men's", [{ ...item, kind: "PRICE ERROR", price: 2.5, pct: 95 }]);
   assert.equal(err.title, "🚨 POSSIBLE PRICE ERROR · Essential Short — $2.50");
   assert.equal(err.priority, 5);
-  const many = buildAnfDealMessage("Men's", Array.from({ length: 11 }, () => item));
-  assert.equal(many.title, "💸 11 deals · Men's");
-  assert.match(many.message, /…and 3 more$/);
+  const first = buildAnfDealMessage("Men's", [{ ...item, kind: "DEAL" }], true);
+  assert.equal(first.title, "💸 DEAL · Essential Short — $11.02");
+  assert.equal(first.priority, 3, "first-scan deals are quieter");
 });
