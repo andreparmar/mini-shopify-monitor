@@ -24,9 +24,12 @@ def hunt_rule(h):
     return rule
 
 def hunt_sizes(h):
-    if not h.get("sizes"):
-        return "any size"
-    return "/".join(h["sizes"]) + (f"  ({'/'.join(h['lengths'])})" if h.get("lengths") else "")
+    tops = "/".join(h["sizes"]) if h.get("sizes") else "any size"
+    if h.get("bottomSizes"):
+        tops = f"tops {tops} · bottoms {'/'.join(h['bottomSizes'])}"
+    if h.get("lengths") and (h.get("sizes") or h.get("bottomSizes")):
+        tops += f"  ({'/'.join(h['lengths'])})"
+    return tops
 
 def ask_hunt(current=None):
     cur = current or {}
@@ -70,12 +73,18 @@ def ask_hunt(current=None):
             return None
         if dept != "any":
             hunt["departments"] = [dept]
-    ui.hint("Sizes: tops use S/M/L/XL…, bottoms use waist sizes (e.g. 32) — list both for both. Commas, spaces optional.")
-    sizes = ui.ask("Your sizes (blank = any size in stock):", default=", ".join(cur.get("sizes", ["L"])))
+    ui.hint("Commas, spaces optional. Bottoms = pants, jeans, shorts, joggers, sweatpants, skirts, swim trunks (by item name).")
+    sizes = ui.ask("Sizes for tops + everything else (e.g. L, XL — blank = any size):", default=", ".join(cur.get("sizes", ["L"])))
     if sizes is None:
         return None
     if _words(sizes):
         hunt["sizes"] = _words(sizes)
+    bottoms = ui.ask("Sizes for bottoms (e.g. M, L, 32, 33 — blank = same as tops):", default=", ".join(cur.get("bottomSizes", [])))
+    if bottoms is None:
+        return None
+    if _words(bottoms):
+        hunt["bottomSizes"] = _words(bottoms)
+    if hunt.get("sizes") or hunt.get("bottomSizes"):
         lengths = ui.ask("Lengths (e.g. Regular, or 32 for jeans; blank = any):", default=", ".join(cur.get("lengths", ["Regular"])))
         if lengths is None:
             return None

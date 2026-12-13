@@ -192,10 +192,22 @@ export function findDeals(hunt: AnfDealHunt, listings: DealListing[], memory: Re
   return out.sort((a, b) => KIND_RANK[a.kind] - KIND_RANK[b.kind] || b.pct - a.pct || a.price - b.price);
 }
 
+// Bottoms, by name: A&F names them "… Pant", "… Jean", "… Short", "… Jogger", "… Skirt"…
+// "Short-Sleeve Tee" is a top, so "short" only counts when "sleeve" doesn't follow it.
+const BOTTOM_WORDS = /\b(pants?|sweatpants?|trousers?|chinos?|jeans?|jeggings?|joggers?|leggings?|shorts?(?![- ]?sleeve)|boardshorts?|skirts?|skorts?|trunks?|bottoms?|culottes?|overalls?)\b/i;
+export function isBottom(name: string): boolean {
+  return BOTTOM_WORDS.test(name);
+}
+
+// The sizes a hunt wants for this item: bottoms can have their own list.
+export function huntSizesFor(hunt: AnfDealHunt, name: string): string[] {
+  return (hunt.bottomSizes?.length && isBottom(name) ? hunt.bottomSizes : hunt.sizes ?? []).map((s) => s.toUpperCase());
+}
+
 // Your sizes of one product that are in stock (any size when the hunt names none).
-export function sizesInStock(hunt: AnfDealHunt, productId: string, col: AnfCollection): AnfSku[] {
+export function sizesInStock(hunt: AnfDealHunt, productId: string, col: AnfCollection, name = ""): AnfSku[] {
   const own = col.skus.filter((s) => s.productId === productId && s.available);
-  const sizes = (hunt.sizes ?? []).map((s) => s.toUpperCase());
+  const sizes = huntSizesFor(hunt, name);
   const lengths = hunt.lengths ?? [];
   const hasLengths = col.skus.some((s) => s.productId === productId && s.length);
   return own.filter(
@@ -302,7 +314,7 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
       for (const c of chunk) {
         const col = res.get(c.listing.productId)?.col;
         if (!col) continue; // unreadable now — it's still a candidate next scan
-        const skus = sizesInStock(hunt, c.listing.productId, col);
+        const skus = sizesInStock(hunt, c.listing.productId, col, c.listing.name);
         const mem = (hs.products[c.listing.productId] ??= { price: c.price, low: c.price, seen: now });
         if (skus.length === 0) {
           mem.sizeMiss = { price: c.price, at: now };
@@ -414,7 +426,10 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
 export function describeHunt(h: AnfDealHunt): string {
   const where = [...(h.categories ?? []).map((c) => h.categoryNames?.[c] ?? CATEGORY_NAMES[c] ?? `category ${c}`), ...(h.search ? [`search "${h.search}"`] : [])].join(" + ");
   const rule = [`${h.minPercentOff ?? DEFAULT_MIN_PCT}%+ off`, ...(h.maxPrice !== undefined ? [`or ≤ ${fmt(h.maxPrice)}`] : [])].join(" ");
-  const sizes = h.sizes?.length ? ` in ${h.sizes.join("/")}${h.lengths?.length ? ` ${h.lengths.join("/")}` : ""}` : " any size";
+  const sizes =
+    (h.sizes?.length ? ` in ${h.sizes.join("/")}` : " any size") +
+    (h.bottomSizes?.length ? ` (bottoms ${h.bottomSizes.join("/")})` : "") +
+    (h.lengths?.length && (h.sizes?.length || h.bottomSizes?.length) ? ` ${h.lengths.join("/")}` : "");
   return `${h.name}: ${where}, ${rule}${sizes}`;
 }
 

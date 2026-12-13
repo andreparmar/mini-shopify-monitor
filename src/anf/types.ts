@@ -141,6 +141,8 @@ export interface AnfDealHunt {
   search?: string; // and/or a search term ("hoodie")
   departments?: string[]; // e.g. ["men's"] — search results also have women's / kids
   sizes?: string[]; // only deals with one of these in stock, e.g. ["L"] (unset = any size)
+  bottomSizes?: string[]; // sizes for bottoms (pants, jeans, shorts, joggers, skirts…), e.g. ["M", "L", "32"];
+  //                         unset = bottoms use `sizes` too. Tops and everything else always use `sizes`.
   lengths?: string[]; // e.g. ["Regular"] (only for products that have lengths)
   minPercentOff?: number; // alert at this % off or more (default 60), using the lowest price you can pay
   maxPrice?: number; // …or at/under this price

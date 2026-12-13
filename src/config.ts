@@ -29,7 +29,7 @@ function validateDeals(anf: AnfConfig): void {
     if (!(h.categories?.length || h.search)) throw new Error(`${label}: give categories (e.g. ["12204"]) and/or a search term`);
     if (h.categories !== undefined && (!Array.isArray(h.categories) || h.categories.some((c) => !/^\d+$/.test(c)))) throw new Error(`${label}: categories must be numeric A&F category ids`);
     if (h.search !== undefined && (typeof h.search !== "string" || h.search.trim().length < 2)) throw new Error(`${label}: search must be at least 2 characters`);
-    for (const f of ["departments", "sizes", "lengths", "include", "exclude", "discord"] as const) {
+    for (const f of ["departments", "sizes", "bottomSizes", "lengths", "include", "exclude", "discord"] as const) {
       if (!strList(h[f])) throw new Error(`${label}: ${f} must be a list of words`);
     }
     if (!h.discord?.length) throw new Error(`${label}: deal alerts go to Discord only — add a Discord webhook to this hunt in cli.py`);

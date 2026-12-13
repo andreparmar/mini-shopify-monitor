@@ -901,7 +901,7 @@ test("a product group A&F no longer has (collectionApiSuccess=false) is its own 
   assert.throws(() => parseCol2({ data: { collection: { collectionApiSuccess: true, collection: { skus: [] } } } }, "1", "2", () => undefined), (e: Error) => !(e instanceof AnfCollectionGoneError));
 });
 
-import { bagPercent, bestPrice, buildCategoryQuery, findDeals, huntCovers, money, parseDealListing, parseDealPage, percentOff, sizesInStock, type DealListing } from "./deals";
+import { bagPercent, bestPrice, buildCategoryQuery, findDeals, huntCovers, money, parseDealListing, parseDealPage, percentOff, sizesInStock, isBottom, huntSizesFor, type DealListing } from "./deals";
 import { buildAnfDealDiscordPayload, type AnfDealItem } from "../notifier";
 
 test("deal hunter: reads A&F's catalog prices, incl. clearance + extra % off in bag and app prices", () => {
@@ -1126,4 +1126,17 @@ test("a pasted A&F category link → its category id", () => {
   const html = `<title>Men's Jeans &amp; Denim | Abercrombie &amp; Fitch</title><script>"ROOT_QUERY": {"category({\\"categoryId\\":\\"12236\\",\\"facet\\":[]})": {"productTotalCount": 75}}</script>`;
   assert.deepEqual(categoryFromPage(html), { id: "12236", name: "Men's Jeans & Denim", products: 75 });
   assert.equal(categoryFromPage("<title>Shirt</title>"), null);
+});
+
+test("bottoms can have their own sizes (M bottoms without M tops)", () => {
+  for (const n of ["Linen-Blend Pull-On Short", "Essential Jogger", "Athletic Straight Jean", "High Rise Satin Maxi Set Skirt", "The A&F Sienna Mini Skort", "Mid Rise High-Leg Moderate Bottom", "Cargo Pants", "7 Inch Swim Trunk"]) {
+    assert.ok(isBottom(n), `${n} is a bottom`);
+  }
+  for (const n of ["Short-Sleeve Essential Tee", "Short Sleeve Polo", "YPB neoKNIT MAX Full-Zip Hoodie", "Collarless Sweater Jacket", "Crochet-Style Ruffle Tank"]) {
+    assert.ok(!isBottom(n), `${n} is not a bottom`);
+  }
+  const hunt = { name: "h", sizes: ["L", "XL"], bottomSizes: ["M", "L", "32"] };
+  assert.deepEqual(huntSizesFor(hunt, "Essential Jogger"), ["M", "L", "32"]);
+  assert.deepEqual(huntSizesFor(hunt, "Essential Hoodie"), ["L", "XL"]);
+  assert.deepEqual(huntSizesFor({ name: "h", sizes: ["L"] }, "Essential Jogger"), ["L"], "no bottomSizes = bottoms use sizes");
 });
