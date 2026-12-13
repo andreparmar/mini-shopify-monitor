@@ -901,7 +901,7 @@ test("a product group A&F no longer has (collectionApiSuccess=false) is its own 
   assert.throws(() => parseCol2({ data: { collection: { collectionApiSuccess: true, collection: { skus: [] } } } }, "1", "2", () => undefined), (e: Error) => !(e instanceof AnfCollectionGoneError));
 });
 
-import { bagPercent, bestPrice, buildCategoryQuery, findDeals, huntCovers, money, parseDealListing, parseDealPage, percentOff, sizesInStock, isBottom, huntSizesFor, type DealListing } from "./deals";
+import { bagPercent, bestPrice, buildCategoryQuery, findDeals, huntCovers, money, parseDealListing, parseDealPage, percentOff, sizesInStock, isBottom, huntSizesFor, everyoneReason, type DealListing } from "./deals";
 import { buildAnfDealDiscordPayload, type AnfDealItem } from "../notifier";
 
 test("deal hunter: reads A&F's catalog prices, incl. clearance + extra % off in bag and app prices", () => {
@@ -1139,4 +1139,26 @@ test("bottoms can have their own sizes (M bottoms without M tops)", () => {
   assert.deepEqual(huntSizesFor(hunt, "Essential Jogger"), ["M", "L", "32"]);
   assert.deepEqual(huntSizesFor(hunt, "Essential Hoodie"), ["L", "XL"]);
   assert.deepEqual(huntSizesFor({ name: "h", sizes: ["L"] }, "Essential Jogger"), ["L"], "no bottomSizes = bottoms use sizes");
+});
+
+test("@everyone only for the big ones, never on the first scan", () => {
+  const hunt = { name: "h", everyone: { percentOff: 80, drop: 40 } };
+  const d = (kind: any, pct: number, price: number, was: number | null = null) => ({ kind, pct, price, was });
+  assert.equal(everyoneReason({ name: "h" }, d("PRICE ERROR", 90, 5), true), null, "off unless the hunt sets it");
+  assert.equal(everyoneReason(hunt, d("PRICE ERROR", 90, 5), false), null, "never on the first scan");
+  assert.equal(everyoneReason(hunt, d("PRICE ERROR", 90, 5), true), "possible price error · 90% off");
+  assert.equal(everyoneReason(hunt, d("NEW DEAL", 82, 18), true), "82% off");
+  assert.equal(everyoneReason(hunt, d("NEW DEAL", 70, 30), true), null);
+  assert.equal(everyoneReason(hunt, d("PRICE DROP", 65, 30, 50), true), "price fell 40% ($50 → $30)");
+  assert.equal(everyoneReason(hunt, d("PRICE DROP", 65, 40, 50), true), null, "a 20% drop isn't enough");
+});
+
+test("@everyone deal: content pings, allowed_mentions lets it through; normal deals can't ping", () => {
+  const base: any = { kind: "NEW DEAL", name: "Tee", color: "", pdpUrl: "https://www.abercrombie.com/shop/us/p/x", collectionId: "1", kicId: "KIC_1-2-3-4", imageUrl: "", price: 9, original: 50, pct: 82, how: "clearance", was: null, lowest: false, sizes: ["L Regular ×3"] };
+  const loud: any = buildAnfDealDiscordPayload("h", { ...base, everyone: "82% off" }, {});
+  assert.match(loud.content, /^@everyone .*82% off.*Tee.*\$9/);
+  assert.deepEqual(loud.allowed_mentions, { parse: ["everyone"] });
+  const quiet: any = buildAnfDealDiscordPayload("h", base, {});
+  assert.equal(quiet.content, undefined);
+  assert.deepEqual(quiet.allowed_mentions, { parse: [] });
 });

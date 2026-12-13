@@ -35,6 +35,13 @@ function validateDeals(anf: AnfConfig): void {
     if (!h.discord?.length) throw new Error(`${label}: deal alerts go to Discord only — add a Discord webhook to this hunt in cli.py`);
     if (h.minPercentOff !== undefined && !(Number.isFinite(h.minPercentOff) && h.minPercentOff >= 0 && h.minPercentOff <= 100)) throw new Error(`${label}: minPercentOff must be 0-100`);
     if (h.maxPrice !== undefined && !(Number.isFinite(h.maxPrice) && h.maxPrice > 0)) throw new Error(`${label}: maxPrice must be a dollar amount`);
+    if (h.everyone !== undefined) {
+      const e = h.everyone;
+      if (typeof e !== "object" || e === null) throw new Error(`${label}: everyone must be { percentOff?, drop? }`);
+      for (const k of ["percentOff", "drop"] as const) {
+        if (e[k] !== undefined && !(Number.isFinite(e[k]) && e[k]! > 0 && e[k]! <= 100)) throw new Error(`${label}: everyone.${k} must be 1-100`);
+      }
+    }
   }
   for (const h of anf.deals) {
     if (h.categoryNames !== undefined && (typeof h.categoryNames !== "object" || Object.values(h.categoryNames).some((v) => typeof v !== "string"))) {

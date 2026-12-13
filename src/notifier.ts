@@ -641,6 +641,7 @@ export interface AnfDealItem {
   lowest: boolean;
   sizes: string[]; // "L Regular ×23"
   coupon?: string | null; // "🎟️ $79 with your …" / "🎟️ Add $12 more to use …"
+  everyone?: string | null; // why this one pings @everyone ("85% off", "price fell 45%")
 }
 
 const dealMoney = (n: number) => `$${Number.isInteger(n) ? n : n.toFixed(2)}`;
@@ -704,7 +705,10 @@ export function buildAnfDealDiscordPayload(
   return {
     username: (opts.username || "Abercrombie & Fitch").slice(0, 80),
     ...(opts.avatarUrl ? { avatar_url: opts.avatarUrl } : {}),
-    allowed_mentions: { parse: [] },
+    // @everyone only for the big ones (see everyoneReason in deals.ts); nothing else ever pings.
+    ...(d.everyone
+      ? { content: `@everyone ${DEAL_ICON[d.kind]} **${d.everyone}** — ${d.name} for **${dealMoney(d.price)}**`.slice(0, 2000), allowed_mentions: { parse: ["everyone"] } }
+      : { allowed_mentions: { parse: [] } }),
     embeds: [
       {
         author: { name: `A&F Deal Hunt · ${huntName}`.slice(0, 256) },

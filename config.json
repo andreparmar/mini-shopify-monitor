@@ -130,7 +130,11 @@
         ],
         "discord": [
           "PRICE_DEALS"
-        ]
+        ],
+        "everyone": {
+          "percentOff": 80,
+          "drop": 40
+        }
       },
       {
         "name": "Woman's Deals",
@@ -160,7 +164,11 @@
         "minPercentOff": 60,
         "discord": [
           "WOMANS_SALE"
-        ]
+        ],
+        "everyone": {
+          "percentOff": 80,
+          "drop": 40
+        }
       }
     ],
     "dealIntervalRangeMinutes": [

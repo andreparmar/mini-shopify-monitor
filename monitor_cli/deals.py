@@ -23,6 +23,13 @@ def hunt_rule(h):
         rule += f" or ≤ ${h['maxPrice']:g}"
     return rule
 
+def everyone_rule(h):
+    e = h.get("everyone")
+    if e is None:
+        return "off"
+    parts = ["price errors"] + ([f"{e['percentOff']}%+ off"] if "percentOff" in e else []) + ([f"price falls {e['drop']}%+"] if "drop" in e else [])
+    return ", ".join(parts)
+
 def hunt_sizes(h):
     tops = "/".join(h["sizes"]) if h.get("sizes") else "any size"
     if h.get("bottomSizes"):
@@ -109,6 +116,15 @@ def ask_hunt(current=None):
         hunt["include"] = _words(inc)
     if _words(exc):
         hunt["exclude"] = _words(exc)
+    ui.hint("@everyone: ping the whole Discord for the big ones (never on the first scan). Possible price errors always ping.")
+    ev = cur.get("everyone")
+    if ui.confirm("@everyone for the big ones?", default=ev is not None):
+        num = lambda v: v.strip() == "" or (v.isdigit() and 1 <= int(v) <= 100) or "1-100, or blank"
+        e_pct = ui.ask("@everyone at what % off or more? (blank = don't ping for % off)", default=str((ev or {}).get("percentOff", 80)), validate=num)
+        e_drop = ui.ask("…or when the price falls this % or more since the last scan? (blank = no)", default=str((ev or {}).get("drop", 40)), validate=num)
+        if e_pct is None or e_drop is None:
+            return None
+        hunt["everyone"] = {**({"percentOff": int(e_pct)} if e_pct.strip() else {}), **({"drop": int(e_drop)} if e_drop.strip() else {})}
     ui.hint("Deal alerts go to Discord only (your phone stays for restocks).")
     picked = pick_anf_discord(cur.get("discord", []), purpose="these deals", allow_none=False)
     if not picked:
@@ -122,6 +138,7 @@ def show_hunt(h):
         [
             ["Sections", " + ".join(section_names(h))],
             ["Alert when", hunt_rule(h)],
+            ["@everyone", everyone_rule(h)],
             ["Your sizes", hunt_sizes(h)],
             ["Only", ", ".join(h.get("include", [])) or "—"],
             ["Never", ", ".join(h.get("exclude", [])) or "—"],

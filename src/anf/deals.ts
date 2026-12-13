@@ -192,6 +192,20 @@ export function findDeals(hunt: AnfDealHunt, listings: DealListing[], memory: Re
   return out.sort((a, b) => KIND_RANK[a.kind] - KIND_RANK[b.kind] || b.pct - a.pct || a.price - b.price);
 }
 
+// Why a deal pings @everyone, or null. Only when the hunt has `everyone` set, never on the
+// first scan (that one posts everything already on sale), and only for: a possible price
+// error, a deal at/over the hunt's % off, or a price that fell by the hunt's drop % since
+// the last scan.
+export function everyoneReason(hunt: AnfDealHunt, d: Pick<AnfDealItem, "kind" | "pct" | "price" | "was">, initialized: boolean): string | null {
+  const e = hunt.everyone;
+  if (!e || !initialized) return null;
+  if (d.kind === "PRICE ERROR") return `possible price error · ${d.pct}% off`;
+  const drop = d.was ? Math.round((1 - d.price / d.was) * 100) : 0;
+  if (e.drop !== undefined && d.was && drop >= e.drop) return `price fell ${drop}% (${fmt(d.was)} → ${fmt(d.price)})`;
+  if (e.percentOff !== undefined && d.pct >= e.percentOff) return `${d.pct}% off`;
+  return null;
+}
+
 // Bottoms, by name: A&F names them "… Pant", "… Jean", "… Short", "… Jogger", "… Skirt"…
 // "Short-Sleeve Tee" is a top, so "short" only counts when "sleeve" doesn't follow it.
 const BOTTOM_WORDS = /\b(pants?|sweatpants?|trousers?|chinos?|jeans?|jeggings?|joggers?|leggings?|shorts?(?![- ]?sleeve)|boardshorts?|skirts?|skorts?|trunks?|bottoms?|culottes?|overalls?)\b/i;
@@ -359,13 +373,14 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
         lowest: hs.initialized && c.lowest && c.was !== null,
         sizes: skus.map((s) => `${s.length ? `${s.size} ${s.length}` : s.size} ×${s.inventory}`),
         coupon: couponAdvice(c.price),
+        everyone: everyoneReason(hunt, { kind: hs.initialized ? c.kind : "DEAL", pct: c.pct, price: c.price, was: c.was }, hs.initialized),
       };
     });
 
     // Discord only (owner's choice: the phone stays for restocks, and ntfy's daily cap is
     // kept for them). One message per deal, every deal in your sizes, best first. Each is
     // marked sent on its own, so a failed send is retried next scan without repeats.
-    const toSend = [...items].sort((a, b) => KIND_RANK[a.kind] - KIND_RANK[b.kind] || b.pct - a.pct);
+    const toSend = [...items].sort((a, b) => Number(!!b.everyone) - Number(!!a.everyone) || KIND_RANK[a.kind] - KIND_RANK[b.kind] || b.pct - a.pct);
     let sent = 0;
     for (const it of toSend) {
       if (sent > 0) await sleep(SEND_GAP_MS);

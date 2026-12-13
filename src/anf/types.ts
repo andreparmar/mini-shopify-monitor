@@ -149,6 +149,12 @@ export interface AnfDealHunt {
   include?: string[]; // name must contain one of these (e.g. ["hoodie", "sweater"])
   exclude?: string[]; // never these (e.g. ["tank", "sock"])
   discord?: string[]; // Discord webhook labels for deal alerts
+  // @everyone in Discord for the big ones (never on the hunt's first scan). Set = on; a
+  // possible price error always pings.
+  everyone?: {
+    percentOff?: number; // this % off or more (e.g. 80)
+    drop?: number; // or the price fell this % or more since the last scan (e.g. 40)
+  };
 }
 
 export interface AnfSkuState {
