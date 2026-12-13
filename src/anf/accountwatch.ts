@@ -38,7 +38,15 @@ export interface AccountWatchState {
   couponsInitialized: boolean;
   bag: Record<string, BagMemory>; // shortSku → last seen
   bagInitialized: boolean;
-  unlocked: Record<string, boolean>; // coupon id → bag total met its minimum at the last check
+  unlocked: Record<string, boolean>; // coupon key → bag total met its minimum at the last check
+  stableKeys?: boolean; // memory is keyed by couponKey (not A&F's rotating id)
+}
+
+// A&F's coupon `id` is an encrypted token that changes every so often for the SAME coupon
+// (seen 2026-12-13: one "$20 off $99+" got a new id every ~15–60 min → repeated NEW COUPON
+// alerts). What it is + when it ends is what makes a coupon the same coupon.
+export function couponKey(c: Pick<AnfCoupon, "kind" | "description" | "badge" | "expiresText">): string {
+  return [c.kind, c.description, c.badge, c.expiresText].map((x) => String(x ?? "").trim().toLowerCase()).join("|");
 }
 
 export type AccountEvent =
@@ -52,7 +60,7 @@ export type AccountEvent =
 export function couponEvents(list: AnfCoupon[], st: AccountWatchState, now = Date.now()): AccountEvent[] {
   const out: AccountEvent[] = [];
   for (const c of list) {
-    const mem = st.coupons[c.id];
+    const mem = st.coupons[couponKey(c)];
     if (!mem) out.push({ type: st.couponsInitialized ? "NEW COUPON" : "YOUR COUPON", coupon: c });
     if (c.expiresAt !== null && c.expiresAt > now) {
       // Only the most urgent un-sent warning (no 3-day notice after the 1-day one).
@@ -80,15 +88,15 @@ export function bagEvents(bag: AnfBagDetails, st: AccountWatchState, coupons: An
     for (const c of coupons) {
       if (c.offer.minSpend === undefined) continue;
       const now = bag.subtotal >= c.offer.minSpend;
-      if (now && st.unlocked[c.id] === false) out.push({ type: "COUPON UNLOCKED", coupon: c, subtotal: bag.subtotal });
+      if (now && st.unlocked[couponKey(c)] === false) out.push({ type: "COUPON UNLOCKED", coupon: c, subtotal: bag.subtotal });
     }
   }
   return out;
 }
 
 export function rememberCoupons(st: AccountWatchState, list: AnfCoupon[], now = Date.now()): void {
-  const ids = new Set(list.map((c) => c.id));
-  for (const c of list) st.coupons[c.id] ??= { seen: now, warned: [] };
+  const ids = new Set(list.map(couponKey));
+  for (const c of list) st.coupons[couponKey(c)] ??= { seen: now, warned: [] };
   for (const [id, m] of Object.entries(st.coupons)) {
     if (!ids.has(id) && !m.gone) m.gone = now;
     if (m.gone && now - m.gone > 90 * 24 * 3600_000) delete st.coupons[id];
@@ -101,7 +109,7 @@ export function rememberBag(st: AccountWatchState, bag: AnfBagDetails, coupons: 
   st.bag = Object.fromEntries(bag.lines.map((l) => [l.shortSku, { price: l.price, soldOut: l.soldOut, name: l.name }]));
   st.bagInitialized = true;
   if (bag.subtotal !== null) {
-    for (const c of coupons) if (c.offer.minSpend !== undefined) st.unlocked[c.id] = bag.subtotal >= c.offer.minSpend;
+    for (const c of coupons) if (c.offer.minSpend !== undefined) st.unlocked[couponKey(c)] = bag.subtotal >= c.offer.minSpend;
   }
 }
 
@@ -145,19 +153,25 @@ export async function runAccountWatch(config: AnfConfig, account: AnfAccount): P
       coupons = await account.coupons();
       lastCoupons = now;
       setActiveCoupons(coupons);
+      if (!st.stableKeys && st.couponsInitialized) {
+        // One-time move off A&F's rotating ids: today's coupons were already announced.
+        st.coupons = Object.fromEntries(coupons.map((c) => [couponKey(c), { seen: now, warned: [] }]));
+        st.unlocked = {};
+      }
+      st.stableKeys = true;
       for (const ev of couponEvents(coupons, st, now)) {
         const ok = await send(ev);
         if (!ok) continue;
         if (ev.type === "COUPON EXPIRING") {
-          const m = st.coupons[ev.coupon.id];
+          const m = st.coupons[couponKey(ev.coupon)];
           // Mark this warning and any earlier one as sent.
           for (const w of WARN_BEFORE) if (ev.coupon.expiresAt! - now <= w.ms && !m.warned.includes(w.key)) m.warned.push(w.key);
         } else if ("coupon" in ev) {
-          st.coupons[ev.coupon.id] = { seen: now, warned: [] };
+          st.coupons[couponKey(ev.coupon)] = { seen: now, warned: [] };
         }
       }
       // Coupons whose announcement failed stay unknown, so they're retried next time.
-      const announced = coupons.filter((c) => st.coupons[c.id]);
+      const announced = coupons.filter((c) => st.coupons[couponKey(c)]);
       rememberCoupons(st, announced, now);
       st.couponList = coupons;
       console.log(`[anf][account-watch] coupons: ${coupons.length ? coupons.map(couponLabel).join(" · ") : "none"}`);

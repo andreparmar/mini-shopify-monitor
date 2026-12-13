@@ -1016,7 +1016,7 @@ test("deal hunter: only your sizes in stock count, and the push reads clearly", 
 
 import { parseBagDetails, parseCouponExpiry, parseCouponOffer, parseCoupons, type AnfCoupon } from "./account";
 import { applyCoupon, couponAdvice } from "./coupons";
-import { bagEvents, couponEvents, rememberBag, rememberCoupons, type AccountWatchState } from "./accountwatch";
+import { bagEvents, couponEvents, couponKey, rememberBag, rememberCoupons, type AccountWatchState } from "./accountwatch";
 import { lowestPrice, watchPriceEvent } from "./monitor";
 import { categoryFromPage } from "./category";
 import { buildAnfAccountDiscordPayload } from "../notifier";
@@ -1065,11 +1065,12 @@ test("account watch: coupons are posted once, warned before expiry; bag markdown
   assert.deepEqual(couponEvents([c], st, now).map((e) => e.type), ["YOUR COUPON"], "first look: every current coupon, once");
   rememberCoupons(st, [c], now);
   assert.deepEqual(couponEvents([c], st, now), [], "nothing new");
-  assert.deepEqual(couponEvents([c, liveCoupon({ id: "c2" })], st, now).map((e) => e.type), ["NEW COUPON"]);
+  assert.deepEqual(couponEvents([liveCoupon({ id: "rotated-token" })], st, now), [], "A&F re-issues the same coupon with a new id: not new");
+  assert.deepEqual(couponEvents([c, liveCoupon({ id: "c2", description: "30% off", badge: "30%" })], st, now).map((e) => e.type), ["NEW COUPON"]);
   const in2days = Date.UTC(2027, 0, 5, 4, 59);
   const exp = couponEvents([c], st, in2days);
   assert.deepEqual(exp.map((e) => [e.type, (e as any).when]), [["COUPON EXPIRING", "in 3 days"]]);
-  st.coupons.c1.warned.push("3d");
+  st.coupons[couponKey(c)].warned.push("3d");
   assert.deepEqual(couponEvents([c], st, in2days), [], "3-day warning sent once");
   assert.equal((couponEvents([c], st, Date.UTC(2027, 0, 6, 12)) [0] as any).when, "within 24 hours");
 
