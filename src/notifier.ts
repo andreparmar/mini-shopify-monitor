@@ -254,6 +254,15 @@ export function anfAppLink(colorway: Pick<AnfColorway, "collectionId" | "kicId" 
   return `https://abercrombie.app.link?${params.map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&")}`;
 }
 
+// The same app link, short enough for Discord's [text](url) markdown. Discord printed the
+// full link as raw text inside a field (≈600 chars, no "/" before the "?"), so this one keeps
+// only what opens the app — the colorway path + the web fallback without its tracking query.
+export function anfAppLinkShort(colorway: Pick<AnfColorway, "collectionId" | "kicId" | "pdpUrl">): string {
+  if (!colorway.collectionId || !/^KIC_[\w-]+$/.test(colorway.kicId)) return colorway.pdpUrl;
+  const web = colorway.pdpUrl.split("?")[0];
+  return `https://abercrombie.app.link/?$deeplink_path=${encodeURIComponent(`product/collection/${colorway.collectionId}/kic/${colorway.kicId}`)}&$desktop_url=${encodeURIComponent(web)}`;
+}
+
 export function buildAnfRestockMessage(
   colorway: AnfColorway,
   skus: AnfSku[],
@@ -685,7 +694,7 @@ export function buildAnfDealDiscordPayload(
     { name: "In stock", value: clampField(sortSizeLines(d.sizes).map(sizeLine), "—"), inline: false },
   ];
   if (d.coupon) fields.push({ name: "Coupon", value: d.coupon.replace(/^🎟️\s*/, ""), inline: false });
-  fields.push({ name: "Links", value: `[Open in the A&F app](${appLink}) · [Web](${d.pdpUrl})`, inline: false });
+  fields.push({ name: "Links", value: `[Open in the A&F app](${anfAppLinkShort(d)}) · [Web](${d.pdpUrl.split("?")[0]})`, inline: false });
   const tags = [
     `${DEAL_ICON[d.kind]} **${label}**`,
     d.color ? titleCase(d.color) : "",

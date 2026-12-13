@@ -1001,7 +1001,8 @@ test("deal hunter: only your sizes in stock count, and the push reads clearly", 
   assert.equal(f["How you get it"], "Clearance $12.97 + extra 15% off in bag");
   assert.equal(f["In stock"], "**L Regular** — 392 left\n**XL Regular** — 199 left", "sizes in order, one per line");
   assert.equal(f.Coupon, 'Add $87.98 more to use your "$20 off $99+" coupon');
-  assert.match(f.Links, /^\[Open in the A&F app\]\(https:\/\/abercrombie\.app\.link\?.*\) · \[Web\]\(https:\/\/www\.abercrombie\.com\/shop\/us\/p\/x\)$/);
+  assert.match(f.Links, /^\[Open in the A&F app\]\(https:\/\/abercrombie\.app\.link\/\?\$deeplink_path=[^\s()]+\) · \[Web\]\(https:\/\/www\.abercrombie\.com\/shop\/us\/p\/x\)$/);
+  assert.ok(!/\$og_/.test(f.Links) && f.Links.length < 300, "short app link — Discord prints a long one as raw text");
   assert.deepEqual(e.fields.slice(0, 3).map((x: any) => x.inline), [true, true, true], "price / was / off side by side");
   assert.deepEqual(one.allowed_mentions, { parse: [] });
   const err = (buildAnfDealDiscordPayload("Men's", { ...item, kind: "PRICE ERROR", price: 2.5, pct: 95, was: null }, {}) as any).embeds[0];
