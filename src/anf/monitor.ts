@@ -405,7 +405,7 @@ async function startAccount(config: AnfConfig): Promise<{ account: AnfAccount | 
 // Startup check of every Discord webhook in use (read-only GET — posts nothing), so a
 // deleted or mistyped webhook is caught now, not when a restock alert fails to go out.
 async function verifyDiscordWebhooks(config: AnfConfig): Promise<void> {
-  const labels = new Set([...config.watches.flatMap((w) => w.discord ?? []), ...(config.report?.discord ?? [])]);
+  const labels = new Set([...config.watches.flatMap((w) => w.discord ?? []), ...(config.report?.discord ?? []), ...(config.deals ?? []).flatMap((h) => h.discord ?? [])]);
   for (const label of labels) {
     const hook = discordWebhookFor(label);
     if (!hook) {
