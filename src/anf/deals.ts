@@ -13,10 +13,10 @@
 import { AnfBlockedError, AnfClient } from "./http";
 import { AnfParseError } from "./parse";
 import { fetchCollectionsBatch, BATCH_MAX } from "./stockapi";
-import { Health, Pacer, jitter, safeHealthAlert, sleep } from "./monitor";
+import { Health, Pacer, jitter, sleep } from "./monitor";
 import { record as journal } from "./journal";
 import { loadState, saveState } from "../state";
-import { sendAnfDealAlert, type AnfDealItem } from "../notifier";
+import { sendAnfDealAlert, sendAnfPromoAlert, type AnfDealItem } from "../notifier";
 import type { AnfCollection, AnfConfig, AnfDealHunt, AnfSku } from "./types";
 
 const CATALOG_BFF =
@@ -24,14 +24,13 @@ const CATALOG_BFF =
 const ORIGIN = "https://www.abercrombie.com";
 const ROWS = 90; // the API's page size (bigger asks still return 90)
 const MAX_PAGES = 30; // per category/search — a runaway guard (men's is ~19)
-const MAX_CONFIRMS = 40; // deals confirmed against the stock API per scan (5 requests)
+const MAX_CONFIRMS = 400; // deals confirmed against the stock API per scan (8 per request); the rest carry to the next scan
 const SIZE_RECHECK_MS = 6 * 60 * 60_000; // a deal missing your size is looked at again after this
 const FORGET_AFTER_MS = 30 * 24 * 60 * 60_000; // drop products not seen for a month
 const DEFAULT_MIN_PCT = 60;
 const DEFAULT_RANGE_MIN: [number, number] = [20, 30];
 const STATE_NAME = "anf-deals";
-const FIRST_SCAN_MAX = 10; // a new hunt's first scan announces only the best 10 already on sale
-const SEND_GAP_MS = 1500; // between individual deal pushes
+const SEND_GAP_MS = 2100; // between Discord messages (a webhook allows ~5 per 2 s, ~30/min per channel)
 
 // ── Listing data ─────────────────────────────────────────────────────────────
 
@@ -226,6 +225,8 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
   const pacer = new Pacer(range[0] * 60, range[1] * 60);
   console.log(`[anf][deals] Starting — ${hunts.length} hunt(s), a scan every ${range[0]}–${range[1]} min: ${hunts.map(describeHunt).join(" · ")}`);
 
+  const discordOpts = (hunt: AnfDealHunt) => ({ labels: hunt.discord ?? [], username: config.discordUsername, avatarUrl: config.discordAvatarUrl });
+
   const fetchAll = async (src: { kind: "category" | "search"; id: string }, first: boolean): Promise<DealListing[]> => {
     const referer = src.kind === "category" ? `${ORIGIN}/shop/us/mens` : `${ORIGIN}/shop/us/search?searchTerm=${encodeURIComponent(src.id)}`;
     const root = src.kind === "category" ? "category" : "searchResults";
@@ -270,7 +271,7 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
       if (state.promosInitialized && (last === undefined || now - last > 2 * 24 * 60 * 60_000)) {
         console.log(`[anf][deals] NEW PROMO "${text}" on ${count} item(s)`);
         journal({ t: now, k: "alert", kind: "NEW PROMO", name: text, sizes: [`${count} items`] });
-        await safeHealthAlert(`🏷️ New A&F promo: ${text}`, `Showing on ${count} item(s) in "${hunt.name}". Deal alerts already count it in the price you'd pay.`);
+        await sendAnfPromoAlert(text, count, hunt.name, discordOpts(hunt)).catch((err) => console.error(`[anf][ERROR] promo alert failed: ${(err as Error).message}`));
       }
       state.promos[k] = now;
     }
@@ -341,15 +342,15 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
       };
     });
 
-    // One push (and one Discord message) per deal, best first. Each is marked sent on its
-    // own, so a failed send is retried next scan without repeating the ones that went out.
-    const discord = hunt.discord?.length ? { labels: hunt.discord, username: config.discordUsername, avatarUrl: config.discordAvatarUrl } : undefined;
-    const toSend = hs.initialized ? items : [...items].sort((a, b) => b.pct - a.pct).slice(0, FIRST_SCAN_MAX);
+    // Discord only (owner's choice: the phone stays for restocks, and ntfy's daily cap is
+    // kept for them). One message per deal, every deal in your sizes, best first. Each is
+    // marked sent on its own, so a failed send is retried next scan without repeats.
+    const toSend = [...items].sort((a, b) => KIND_RANK[a.kind] - KIND_RANK[b.kind] || b.pct - a.pct);
     let sent = 0;
     for (const it of toSend) {
-      if (sent > 0) await sleep(SEND_GAP_MS); // ntfy + Discord rate limits
+      if (sent > 0) await sleep(SEND_GAP_MS);
       try {
-        await sendAnfDealAlert(hunt.name, [it], !hs.initialized, discord);
+        await sendAnfDealAlert(hunt.name, it, !hs.initialized, discordOpts(hunt));
         hs.products[it.productId].alerted = it.price;
         journal({ t: Date.now(), k: "alert", kind: it.kind, name: it.name, sizes: [`${fmt(it.price)} (${it.pct}% off)`, ...it.sizes] });
         sent++;

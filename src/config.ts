@@ -32,6 +32,7 @@ function validateDeals(anf: AnfConfig): void {
     for (const f of ["departments", "sizes", "lengths", "include", "exclude", "discord"] as const) {
       if (!strList(h[f])) throw new Error(`${label}: ${f} must be a list of words`);
     }
+    if (!h.discord?.length) throw new Error(`${label}: deal alerts go to Discord only — add a Discord webhook to this hunt in cli.py`);
     if (h.minPercentOff !== undefined && !(Number.isFinite(h.minPercentOff) && h.minPercentOff >= 0 && h.minPercentOff <= 100)) throw new Error(`${label}: minPercentOff must be 0-100`);
     if (h.maxPrice !== undefined && !(Number.isFinite(h.maxPrice) && h.maxPrice > 0)) throw new Error(`${label}: maxPrice must be a dollar amount`);
   }

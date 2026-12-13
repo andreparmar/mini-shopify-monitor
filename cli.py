@@ -614,9 +614,12 @@ def ask_anf_hunt(current=None):
         hunt["include"] = _words(inc)
     if _words(exc):
         hunt["exclude"] = _words(exc)
+    print("  Deal alerts go to Discord only (your phone stays for restocks).")
     picked = pick_anf_discord(cur.get("discord", []))
-    if picked:
-        hunt["discord"] = picked
+    if not picked:
+        print("  A deal hunt needs a Discord webhook — not saved.")
+        return None
+    hunt["discord"] = picked
     return hunt
 
 def edit_anf_deals(config):

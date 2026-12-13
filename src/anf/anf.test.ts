@@ -902,7 +902,7 @@ test("a product group A&F no longer has (collectionApiSuccess=false) is its own 
 });
 
 import { bagPercent, bestPrice, buildCategoryQuery, findDeals, huntCovers, money, parseDealListing, parseDealPage, percentOff, sizesInStock, type DealListing } from "./deals";
-import { buildAnfDealMessage, type AnfDealItem } from "../notifier";
+import { buildAnfDealDiscordPayload, type AnfDealItem } from "../notifier";
 
 test("deal hunter: reads A&F's catalog prices, incl. clearance + extra % off in bag and app prices", () => {
   assert.equal(money("Was $35, now $17.50"), 35);
@@ -988,15 +988,18 @@ test("deal hunter: only your sizes in stock count, and the push reads clearly", 
     kind: "PRICE DROP", name: "Essential Short", color: "navy", pdpUrl: "https://www.abercrombie.com/shop/us/p/x", collectionId: "700001", kicId: "KIC_123-1",
     imageUrl: "https://img/x.jpg", price: 11.02, original: 50, pct: 78, how: "clearance $12.97 + extra 15% off in bag", was: 14.97, lowest: true, sizes: ["L Regular ×4"],
   };
-  const one = buildAnfDealMessage("Men's", [item]);
-  assert.equal(one.title, "📉 PRICE DROP · Essential Short — $11.02");
-  assert.equal(one.message, "Navy\n78% off $50 · clearance $12.97 + extra 15% off in bag · was $14.97 · lowest yet\nIn stock: L Regular ×4\nHunt: Men's");
-  assert.equal(one.priority, 4);
-  assert.ok(one.click?.startsWith("https://abercrombie.app.link?"));
-  const err = buildAnfDealMessage("Men's", [{ ...item, kind: "PRICE ERROR", price: 2.5, pct: 95 }]);
-  assert.equal(err.title, "🚨 POSSIBLE PRICE ERROR · Essential Short — $2.50");
-  assert.equal(err.priority, 5);
-  const first = buildAnfDealMessage("Men's", [{ ...item, kind: "DEAL" }], true);
-  assert.equal(first.title, "💸 DEAL · Essential Short — $11.02");
-  assert.equal(first.priority, 3, "first-scan deals are quieter");
+  // Discord only, one message per deal.
+  const one = buildAnfDealDiscordPayload("Men's", item, { username: "A&F" }, false, new Date(0)) as any;
+  assert.equal(one.embeds.length, 1);
+  const e = one.embeds[0];
+  assert.equal(e.title, "📉 Essential Short — $11.02");
+  assert.equal(e.description, "**PRICE DROP** · Navy\n78% off $50 · clearance $12.97 + extra 15% off in bag · was $14.97 · lowest yet\nIn stock: L Regular ×4\n[Open on the web](https://www.abercrombie.com/shop/us/p/x)");
+  assert.ok(e.url.startsWith("https://abercrombie.app.link?"), "title opens the A&F app");
+  assert.deepEqual(one.allowed_mentions, { parse: [] });
+  const err = (buildAnfDealDiscordPayload("Men's", { ...item, kind: "PRICE ERROR", price: 2.5, pct: 95 }, {}) as any).embeds[0];
+  assert.equal(err.title, "🚨 Essential Short — $2.50");
+  assert.match(err.description, /^\*\*POSSIBLE PRICE ERROR\*\*[\s\S]*check out right away/);
+  assert.equal(err.color, 0xe74c3c);
+  const first = (buildAnfDealDiscordPayload("Men's", { ...item, kind: "DEAL" }, {}, true) as any).embeds[0];
+  assert.match(first.author.name, /already on sale when the hunt started/);
 });
