@@ -3,6 +3,8 @@ import type { CartLinksConfig, CheckoutDetails, VariantState } from "./types";
 import type { AnfCartResult, AnfColorway, AnfSku } from "./anf/types";
 import { telLink, type AnfStoreStock } from "./anf/stores";
 import { stats } from "./anf/stats";
+import { couponAdvice } from "./anf/coupons";
+import type { AccountEvent } from "./anf/accountwatch";
 
 const NTFY_TOPIC = process.env.NTFY_TOPIC!;
 // A&F alerts + A&F health warnings can go to their own topic (set NTFY_TOPIC_ANF in .env /
@@ -615,7 +617,7 @@ export async function sendAnfStockChangeAlert(colorway: AnfColorway, changes: An
 //   78% off $50 · clearance $12.97 + extra 15% off in bag · was $14.97 · lowest yet
 //   In stock: L Regular ×23
 export interface AnfDealItem {
-  kind: "PRICE ERROR" | "PRICE DROP" | "NEW DEAL" | "DEAL";
+  kind: "PRICE ERROR" | "PRICE DROP" | "NEW DEAL" | "DEAL" | "TARGET HIT";
   name: string;
   color: string;
   pdpUrl: string;
@@ -629,17 +631,19 @@ export interface AnfDealItem {
   was: number | null;
   lowest: boolean;
   sizes: string[]; // "L Regular ×23"
+  coupon?: string | null; // "🎟️ $79 with your …" / "🎟️ Add $12 more to use …"
 }
 
 const dealMoney = (n: number) => `$${Number.isInteger(n) ? n : n.toFixed(2)}`;
-const DEAL_ICON: Record<AnfDealItem["kind"], string> = { "PRICE ERROR": "🚨", "PRICE DROP": "📉", "NEW DEAL": "🆕", DEAL: "💸" };
-const DEAL_COLOR: Record<AnfDealItem["kind"], number> = { "PRICE ERROR": 0xe74c3c, "PRICE DROP": 0x2ecc71, "NEW DEAL": 0x1abc9c, DEAL: 0xf1c40f };
+const DEAL_ICON: Record<AnfDealItem["kind"], string> = { "PRICE ERROR": "🚨", "PRICE DROP": "📉", "NEW DEAL": "🆕", DEAL: "💸", "TARGET HIT": "🎯" };
+const DEAL_COLOR: Record<AnfDealItem["kind"], number> = { "PRICE ERROR": 0xe74c3c, "PRICE DROP": 0x2ecc71, "NEW DEAL": 0x1abc9c, DEAL: 0xf1c40f, "TARGET HIT": 0xe91e63 };
 
 export function describeDeal(d: AnfDealItem): string[] {
   const off = d.original && d.pct ? `${d.pct}% off ${dealMoney(d.original)}` : "";
   return [
     [off, d.how, d.was !== null ? `was ${dealMoney(d.was)}` : "", d.lowest ? "lowest yet" : ""].filter(Boolean).join(" · "),
     `In stock: ${d.sizes.join(", ")}`,
+    ...(d.coupon ? [d.coupon] : []),
   ];
 }
 
@@ -719,6 +723,77 @@ export async function sendAnfPromoAlert(text: string, count: number, huntName: s
       timestamp: new Date().toISOString(),
     }],
   }, discord);
+}
+
+// ── Account watcher (Discord only): coupons + your bag ───────────────────────
+
+const ACCOUNT_ICON: Record<AccountEvent["type"], string> = {
+  "NEW COUPON": "🎟️", "YOUR COUPON": "🎟️", "COUPON EXPIRING": "⏳", "BAG PRICE DROP": "📉", "BAG SOLD OUT": "⚠️", "BAG BACK IN STOCK": "✅", "COUPON UNLOCKED": "🔓",
+};
+const ACCOUNT_COLOR: Record<AccountEvent["type"], number> = {
+  "NEW COUPON": 0x9b59b6, "YOUR COUPON": 0x9b59b6, "COUPON EXPIRING": 0xe67e22, "BAG PRICE DROP": 0x2ecc71, "BAG SOLD OUT": 0xe74c3c, "BAG BACK IN STOCK": 0x2ecc71, "COUPON UNLOCKED": 0x1abc9c,
+};
+const BAG_URL = "https://www.abercrombie.com/shop/us/bag";
+
+export function buildAnfAccountDiscordPayload(ev: AccountEvent, opts: { username?: string; avatarUrl?: string }, now = new Date()): Record<string, unknown> {
+  let title: string;
+  const lines: string[] = [];
+  let url = BAG_URL;
+  let thumb: string | undefined;
+  if ("coupon" in ev) {
+    const c = ev.coupon;
+    const what = c.description || c.title;
+    title =
+      ev.type === "NEW COUPON" ? `New coupon: ${what}` :
+      ev.type === "YOUR COUPON" ? `Your coupon: ${what}` :
+      ev.type === "COUPON EXPIRING" ? `Coupon expires ${ev.when}: ${what}` :
+      `Your bag unlocked: ${what}`;
+    if (c.title && c.title !== what) lines.push(`**${c.title}**${c.kind === "Reward" ? " · reward" : ""}`);
+    if (c.expiresText) lines.push(c.expiresText);
+    if (ev.type === "COUPON UNLOCKED") lines.push(`Bag total $${ev.subtotal.toFixed(2)} — apply it at checkout.`);
+    else lines.push(c.offer.minSpend !== undefined ? `Applies to a bag of $${c.offer.minSpend}+ — apply it in your bag at checkout.` : "Apply it in your bag at checkout.");
+    if (c.exclusionUrl) lines.push(`[Exclusions](${c.exclusionUrl})`);
+  } else {
+    const l = ev.line;
+    const appLink = anfAppLink({ collectionId: l.collectionId, kicId: l.kicId, pdpUrl: BAG_URL, imageUrl: "", name: l.name });
+    url = l.collectionId && l.kicId ? appLink : BAG_URL;
+    thumb = l.kicId ? `https://img.abercrombie.com/is/image/anf/${l.kicId}_prod1.jpg?policy=product-large` : undefined;
+    const size = [l.size, l.color].filter(Boolean).join(" · ");
+    if (ev.type === "BAG PRICE DROP") {
+      title = `Price drop in your bag: ${l.name} — $${l.price!.toFixed(2)}`;
+      lines.push(`${size}`, `was $${ev.was.toFixed(2)}${l.originalPrice ? ` · ${Math.round((1 - l.price! / l.originalPrice) * 100)}% off $${l.originalPrice}` : ""}`);
+      const tip = couponAdvice(l.price!);
+      if (tip) lines.push(tip);
+    } else if (ev.type === "BAG SOLD OUT") {
+      title = `Sold out in your bag: ${l.name}`;
+      lines.push(size, "It can't be checked out until it's back. The restock monitor only watches items you've added as watches.");
+    } else {
+      title = `Back in stock in your bag: ${l.name}`;
+      lines.push(size, "Check out soon — being in your bag doesn't hold it.");
+    }
+    if (l.finalSale) lines.push("Final sale (no returns)");
+    lines.push(`[Open your bag](${BAG_URL})`);
+  }
+  return {
+    username: (opts.username || "Abercrombie & Fitch").slice(0, 80),
+    ...(opts.avatarUrl ? { avatar_url: opts.avatarUrl } : {}),
+    allowed_mentions: { parse: [] },
+    embeds: [{
+      author: { name: "A&F · your account" },
+      title: `${ACCOUNT_ICON[ev.type]} ${title}`.slice(0, 256),
+      url,
+      description: lines.filter(Boolean).join("\n").slice(0, 4096),
+      color: ACCOUNT_COLOR[ev.type],
+      ...(thumb ? { thumbnail: { url: thumb } } : {}),
+      footer: { text: "Abercrombie & Fitch Account Watch" },
+      timestamp: now.toISOString(),
+    }],
+  };
+}
+
+export async function sendAnfAccountAlert(ev: AccountEvent, discord: DealDiscord): Promise<void> {
+  await postDealToDiscord(ev.type, buildAnfAccountDiscordPayload(ev, discord), discord);
+  stats.alert("ACCOUNT");
 }
 
 // Monitor-health notices (blocked / recovered / watched item missing), so a monitor

@@ -78,6 +78,7 @@ def format_anf_watch(w):
     discord = f"  + Discord: {', '.join(w['discord'])}" if w.get("discord") else ""
     cart = "  + auto-cart" if w.get("autoCart") else ""
     cart += "  (restocks only, no stock-change pings)" if w.get("stockChanges") is False else ""
+    cart += f"  🎯 ${w['targetPrice']:g}" if w.get("targetPrice") is not None else ""
     kw = f"  + keyword search \"{w['keywords']['search']}\"" if w.get("keywords") else ""
     return f"{w['name']}  [{sizes}]{stores}{discord}{cart}{kw}"
 
@@ -545,13 +546,17 @@ def edit_anf_stock_changes(config):
 
 # ── Deal hunter (whole categories / searches → best prices in your size) ──────
 
-ANF_DEAL_CATEGORIES = [("Men's — everything full price + sale", "12202"), ("Men's clearance", "12204"), ("Men's new arrivals", "12835")]
+ANF_DEAL_CATEGORIES = [
+    ("Men's — everything full price + sale", "12202"), ("Men's clearance", "12204"), ("Men's new arrivals", "12835"),
+    ("Women's — everything full price + sale", "12203"), ("Women's clearance", "12205"), ("Women's new arrivals", "12266"),
+]
 
 def _words(text):
     return [w.strip() for w in (text or "").split(",") if w.strip()]
 
 def format_anf_hunt(h):
     names = dict((cid, label.split(" —")[0]) for label, cid in ANF_DEAL_CATEGORIES)
+    names.update(h.get("categoryNames", {}))
     where = [names.get(c, f"category {c}") for c in h.get("categories", [])] + ([f'search "{h["search"]}"'] if h.get("search") else [])
     rule = f"{h.get('minPercentOff', 60)}%+ off" + (f" or ≤ ${h['maxPrice']:g}" if h.get("maxPrice") is not None else "")
     sizes = f"{'/'.join(h['sizes'])}{(' ' + '/'.join(h['lengths'])) if h.get('lengths') else ''}" if h.get("sizes") else "any size"
@@ -564,19 +569,43 @@ def ask_anf_hunt(current=None):
     name = questionary.text("Name for this hunt:", default=cur.get("name", "Men's deals")).ask()
     if not name:
         return None
+    preset_ids = [cid for _, cid in ANF_DEAL_CATEGORIES]
     cats = questionary.checkbox(
         "Scan which A&F sections?",
         choices=[questionary.Choice(label, value=cid, checked=cid in cur.get("categories", ["12202", "12204"])) for label, cid in ANF_DEAL_CATEGORIES],
     ).ask()
     if cats is None:
         return None
+    # Sections added earlier by link stay unless you remove them here.
+    names = dict(cur.get("categoryNames", {}))
+    extra = [c for c in cur.get("categories", []) if c not in preset_ids]
+    if extra:
+        keep = questionary.checkbox("Keep these sections you added by link?",
+                                    choices=[questionary.Choice(names.get(c, f"category {c}"), value=c, checked=True) for c in extra]).ask()
+        if keep is None:
+            return None
+        cats += keep
+    while questionary.confirm("Add another section by pasting an A&F category link? (e.g. kids, jeans, a sale page)", default=False).ask():
+        link = questionary.text("Paste the A&F category page link:").ask()
+        if not link:
+            break
+        r = run_anf_node("category.ts", [link.strip()], "Reading that page")
+        if r.get("error"):
+            print(f"  ✗ {r['error']}")
+            continue
+        if r["id"] not in cats:
+            cats.append(r["id"])
+        names[r["id"]] = r["name"]
+        print(f"  ✓ Added {r['name']} ({r.get('products') or '?'} products)")
+    names = {k: v for k, v in names.items() if k in cats}
     search = questionary.text("Also a search term? (e.g. hoodie — blank = none):", default=cur.get("search", "")).ask()
     if search is None:
         return None
     if not cats and not search.strip():
         print("  Pick at least one section or a search term.")
         return None
-    hunt = {"name": name.strip(), **({"categories": cats} if cats else {}), **({"search": search.strip()} if search.strip() else {})}
+    hunt = {"name": name.strip(), **({"categories": cats} if cats else {}), **({"categoryNames": names} if names else {}),
+            **({"search": search.strip()} if search.strip() else {})}
     if search.strip():
         dept = questionary.select("Search results from which department?", choices=["men's", "women's", "any (kids skipped)"],
                                   default=(cur.get("departments") or ["men's"])[0] if cur.get("departments") else "men's").ask()
@@ -630,7 +659,9 @@ def edit_anf_deals(config):
         print("\n  Deal hunts" + (f" (a scan every {anf.get('dealIntervalRangeMinutes', [20, 30])[0]}–{anf.get('dealIntervalRangeMinutes', [20, 30])[1]} min):" if hunts else ": none yet"))
         for h in hunts:
             print(f"    • {format_anf_hunt(h)}")
-        action = questionary.select("Deal hunter:", choices=["Add hunt", "Edit hunt", "Remove hunt", "Scan speed", "← Back"]).ask()
+        fl = anf.get("dealFastLaneMinutes", [3, 6])
+        print(f"  Fast lane (cheapest 90 of each section): {'off' if fl is False else f'every {fl[0]}–{fl[1]} min'}")
+        action = questionary.select("Deal hunter:", choices=["Add hunt", "Edit hunt", "Remove hunt", "Scan speed", "Fast lane (catch price errors in minutes)", "← Back"]).ask()
         if not action or action == "← Back":
             return
         if action == "Add hunt":
@@ -662,6 +693,24 @@ def edit_anf_deals(config):
                     continue
                 hunts[i] = h
                 anf["deals"] = hunts
+        elif action.startswith("Fast lane"):
+            on = questionary.confirm("Check each section's 90 cheapest items between full scans? (catches price errors + deep markdowns in minutes)",
+                                     default=anf.get("dealFastLaneMinutes", [3, 6]) is not False).ask()
+            if on is None:
+                continue
+            if not on:
+                anf["dealFastLaneMinutes"] = False
+            else:
+                r = anf.get("dealFastLaneMinutes") or [3, 6]
+                lo = questionary.text("Shortest wait (minutes, ≥ 2):", default=str(r[0]), validate=lambda v: v.isdigit() and int(v) >= 2 or "at least 2").ask()
+                hi = questionary.text("Longest wait (minutes):", default=str(r[1]), validate=lambda v: v.isdigit() and int(v) <= 60 or "at most 60").ask()
+                if lo is None or hi is None or int(hi) <= int(lo):
+                    print("  Longest must be more than shortest.")
+                    continue
+                if [int(lo), int(hi)] == [3, 6]:
+                    anf.pop("dealFastLaneMinutes", None)
+                else:
+                    anf["dealFastLaneMinutes"] = [int(lo), int(hi)]
         elif action == "Scan speed":
             r = anf.get("dealIntervalRangeMinutes", [20, 30])
             lo = questionary.text("Shortest wait between scans (minutes, ≥ 10):", default=str(r[0]), validate=lambda v: v.isdigit() and int(v) >= 10 or "at least 10").ask()
@@ -674,6 +723,56 @@ def edit_anf_deals(config):
             anf["dealIntervalRangeMinutes"] = [int(lo), int(hi)]
         save_config(config)
         print("  ✓ Saved. Deploy (push → Fly) to apply it.")
+
+def edit_anf_price_target(config):
+    """Discord message when a watched item's price drops (any markdown) or hits your target."""
+    watches = anf_config(config)["watches"]
+    if not watches:
+        print("  No A&F watches.")
+        return
+    i = questionary.select(
+        "Price target for which watch?",
+        choices=[questionary.Choice(format_anf_watch(w), value=n) for n, w in enumerate(watches)] + ["← Back"],
+    ).ask()
+    if i is None or i == "← Back":
+        return
+    w = watches[i]
+    if not w.get("discord"):
+        print("  This watch has no Discord webhook — price alerts go to Discord only. Add one first (Discord webhooks for a watch).")
+        return
+    print("  Every markdown on this item is posted to its Discord channel; a target adds a 🎯 alert when the price reaches it.")
+    t = questionary.text("Target price ($, blank = no target):", default=str(w.get("targetPrice", "")),
+                         validate=lambda v: v.strip() == "" or v.replace(".", "", 1).isdigit() or "a number like 60").ask()
+    if t is None:
+        return
+    if t.strip():
+        w["targetPrice"] = float(t)
+    else:
+        w.pop("targetPrice", None)
+    save_config(config)
+    print(f"  ✓ {format_anf_watch(w)}")
+    print("  Deploy (push → Fly) to apply it.")
+
+def edit_anf_account_alerts(config):
+    """Coupons (new / expiring) + your bag (price drops, sold out, coupon unlocked) → Discord."""
+    anf = anf_config(config)
+    cur = anf.get("accountAlerts", {})
+    print("  Uses the A&F sign-in already on the server (A&F account → Sign in on this Mac → send to Fly).")
+    print("  Posts: every coupon/reward on your account (once), new ones, 3-day + 1-day expiry reminders,")
+    print("         price drops / sold out / back in stock for items in your bag, and when your bag unlocks a coupon.")
+    on = questionary.confirm("Turn coupon + bag alerts on?", default=bool(cur)).ask()
+    if on is None:
+        return
+    if not on:
+        anf.pop("accountAlerts", None)
+    else:
+        picked = pick_anf_discord(cur.get("discord", []))
+        if not picked:
+            print("  Needs a Discord webhook — not saved.")
+            return
+        anf["accountAlerts"] = {"discord": picked, **({"intervalRangeMinutes": cur["intervalRangeMinutes"]} if cur.get("intervalRangeMinutes") else {})}
+    save_config(config)
+    print("  ✓ Saved. Deploy (push → Fly) to apply it.")
 
 def edit_anf_keywords(config):
     """Keyword search: catch the item if A&F re-lists it as a new product (new id / SKUs)."""
@@ -807,7 +906,7 @@ def anf_menu(config):
         action = questionary.select(
             "Action:",
             choices=["What happened? (monitor report)", "Add watch", "In-store stores for a watch", "Discord webhooks for a watch",
-                     "Auto-cart for a watch", "Stock-change pings for a watch", "Keyword search for a watch", "Deal hunter (best prices in your size)", "Remove watch", "Online check speed", "In-store check speed", "Discord name & avatar",
+                     "Auto-cart for a watch", "Stock-change pings for a watch", "Keyword search for a watch", "Deal hunter (best prices in your size)", "Price target for a watch", "Coupons + bag alerts", "Remove watch", "Online check speed", "In-store check speed", "Discord name & avatar",
                      "A&F account (auto-cart sign-in)", "← Back"],
         ).ask()
         if not action or action == "← Back":
@@ -830,6 +929,10 @@ def anf_menu(config):
             edit_anf_keywords(config)
         elif action.startswith("Deal hunter"):
             edit_anf_deals(config)
+        elif action == "Price target for a watch":
+            edit_anf_price_target(config)
+        elif action == "Coupons + bag alerts":
+            edit_anf_account_alerts(config)
         elif action.startswith("A&F account"):
             edit_anf_account(config)
         elif action == "Remove watch":

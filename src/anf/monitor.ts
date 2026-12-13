@@ -1,6 +1,6 @@
 import { loadState, saveState } from "../state";
 import {
-  checkDiscordWebhook, describeStockChange, discordWebhookFor, DiscordWebhookGoneError, postDiscord, sendAnfHealthAlert, sendAnfRestockAlert, sendAnfStockChangeAlert,
+  checkDiscordWebhook, describeStockChange, sendAnfDealAlert, discordWebhookFor, DiscordWebhookGoneError, postDiscord, sendAnfHealthAlert, sendAnfRestockAlert, sendAnfStockChangeAlert,
   type AnfDiscordOptions, type AnfStockChange,
 } from "../notifier";
 import { ago, buildSnapshotEmbed, dueSlot, stats, type CheckKind, type WatchStockLine } from "./stats";
@@ -8,6 +8,8 @@ import { AnfBlockedError, AnfClient } from "./http";
 import { parsePdp, watchCovers, withGridPosition, type HiddenColorwayLookup } from "./parse";
 import { AnfCollectionGoneError, BATCH_MAX, fetchCollection, fetchCollectionsBatch } from "./stockapi";
 import { record as journal } from "./journal";
+import { runAccountWatch } from "./accountwatch";
+import { couponAdvice } from "./coupons";
 import { matchesKeywords, searchListings, watchForListing, type SearchListing } from "./keywords";
 import { searchStoreStock, type AnfStoreStock } from "./stores";
 import { AnfAccount, AnfLoginRejectedError, decodeSession, readAccountCredentials, readAccountSession, RESYNC_HINT, type AnfSavedSession } from "./account";
@@ -17,6 +19,7 @@ const STATE_NAME = "anf";
 const STORE_STATE_NAME = "anf-stores";
 const DISCOVERED_STATE_NAME = "anf-discovered"; // items the keyword search found
 const LEVELS_STATE_NAME = "anf-levels"; // productId → shortSku → units, for stock-change pings
+const PRICES_STATE_NAME = "anf-watch-prices"; // productId → lowest price last seen
 const MOVED_STATE_NAME = "anf-collections"; // productId → collection id A&F moved it to
 const RELOCATE_EVERY_MS = 10 * 60_000; // how often to look up a product A&F seems to have moved
 const UNLISTED_STATE_NAME = "anf-unlisted"; // watches A&F has taken off the site, and since when
@@ -249,6 +252,27 @@ export class Health {
   }
 }
 
+const dollars = (v: unknown): number | null => {
+  const m = /\$?\s*([\d,]+(?:\.\d+)?)/.exec(String(v ?? ""));
+  return m ? Number(m[1].replace(/,/g, "")) : null;
+};
+const dollarText = (n: number) => `$${Number.isInteger(n) ? n : n.toFixed(2)}`;
+
+// The lowest price you can pay for a product right now (sale or app/member price).
+export function lowestPrice(skus: AnfSku[]): number | null {
+  const all = skus.flatMap((s) => [dollars(s.price), dollars(s.memberPrice)]).filter((n): n is number => n !== null && n > 0);
+  return all.length ? Math.min(...all) : null;
+}
+
+// Price change on a watched item worth a message: a markdown, or crossing your target.
+// The first price seen is only a baseline — unless it's already at/under your target.
+export function watchPriceEvent(prev: number | undefined, price: number, target?: number): { kind: "PRICE DROP" | "TARGET HIT"; was: number | null } | null {
+  const hitsTarget = target !== undefined && price <= target;
+  if (prev === undefined) return hitsTarget ? { kind: "TARGET HIT", was: null } : null;
+  if (price >= prev - 0.009) return null;
+  return { kind: hitsTarget && prev > target! ? "TARGET HIT" : "PRICE DROP", was: prev };
+}
+
 // Sizes whose unit count differs from the last check. No baseline yet (first check of a
 // product, or a fresh install) → nothing: the first look sets the baseline silently.
 export function stockChanges(before: Record<string, number> | undefined, own: AnfSku[]): AnfStockChange[] {
@@ -405,7 +429,7 @@ async function startAccount(config: AnfConfig): Promise<{ account: AnfAccount | 
 // Startup check of every Discord webhook in use (read-only GET — posts nothing), so a
 // deleted or mistyped webhook is caught now, not when a restock alert fails to go out.
 async function verifyDiscordWebhooks(config: AnfConfig): Promise<void> {
-  const labels = new Set([...config.watches.flatMap((w) => w.discord ?? []), ...(config.report?.discord ?? []), ...(config.deals ?? []).flatMap((h) => h.discord ?? [])]);
+  const labels = new Set([...config.watches.flatMap((w) => w.discord ?? []), ...(config.report?.discord ?? []), ...(config.deals ?? []).flatMap((h) => h.discord ?? []), ...(config.accountAlerts?.discord ?? [])]);
   for (const label of labels) {
     const hook = discordWebhookFor(label);
     if (!hook) {
@@ -651,6 +675,9 @@ export async function runAnf(config: AnfConfig): Promise<void> {
   // never pings old changes and never misses one made while it was down).
   const levels = loadState<Record<string, Record<string, number>>>(LEVELS_STATE_NAME);
   let levelsDirty = false;
+  // Lowest price of each watched product at the last check (price-drop / target alerts).
+  const prices = loadState<Record<string, number>>(PRICES_STATE_NAME);
+  let pricesDirty = false;
 
   // Product-page metadata (names, photos, hidden colorways) per URL, refreshed every 30 min.
   const pageMeta = new Map<string, { col: AnfCollection; at: number }>();
@@ -684,6 +711,21 @@ export async function runAnf(config: AnfConfig): Promise<void> {
 
   const acct = await startAccount(config);
   void verifyDiscordWebhooks(config);
+  if (config.accountAlerts?.discord.length) {
+    // Same account object as auto-cart (one cookie jar per session — two copies of one
+    // session could step on each other's cookies). Without auto-cart, a read-only one.
+    let account = acct.account;
+    if (!account) {
+      const raw = readAccountSession();
+      try {
+        if (raw) account = new AnfAccount(null, decodeSession(raw));
+      } catch (err) {
+        console.error(`[anf][account-watch] saved session unreadable: ${(err as Error).message}`);
+      }
+    }
+    if (account) void runAccountWatch(config, account).catch((err) => console.error("[anf][ERROR] account watch crashed:", err));
+    else console.error("[anf][account-watch] OFF — no A&F session on the server (cli.py → A&F account → Sign in on this Mac → send to Fly)");
+  }
 
   const byUrl = new Map<string, AnfWatch[]>();
   for (const w of config.watches) byUrl.set(w.pdpUrl, [...(byUrl.get(w.pdpUrl) ?? []), w]);
@@ -955,8 +997,52 @@ export async function runAnf(config: AnfConfig): Promise<void> {
           levelsDirty = true;
         }
       }
+
+      // Price watch (Discord only): any markdown on a watched item, and your target price.
+      for (const pid of new Set(watches.map((w) => w.productId))) {
+        const own = collection.skus.filter((s) => s.productId === pid);
+        const price = lowestPrice(own);
+        if (price === null) continue;
+        const owner = watches.find((w) => w.productId === pid)!;
+        const target = watches.find((w) => w.productId === pid && w.targetPrice !== undefined)?.targetPrice;
+        const prev = prices[pid];
+        const ev = watchPriceEvent(prev, price, target);
+        if (ev) {
+          const d = discordFor(config, owner, collection);
+          const colorway = collection.colorways.find((c) => c.productId === pid) ?? colorwayFromWatch(owner);
+          const original = Math.max(...own.map((x) => dollars(x.originalPrice ?? x.price) ?? 0)) || null;
+          const mine = own.filter((x) => watches.some((w) => w.productId === pid && watchCovers(x, w)));
+          const inStock = mine.filter((x) => x.available);
+          if (!d?.labels.length) {
+            console.warn(`[anf][price] ${owner.name} ${ev.kind} ${prev ?? "?"} → ${price} — no Discord on this watch, not sent`);
+          } else {
+            try {
+              await sendAnfDealAlert(`your watch`, {
+                kind: ev.kind, name: colorway.name, color: colorway.color, pdpUrl: colorway.pdpUrl, collectionId: colorway.collectionId ?? collectionIdFor(url, watches) ?? "",
+                kicId: colorway.kicId, imageUrl: colorway.imageUrl, price, original, pct: original ? Math.round((1 - price / original) * 100) : 0,
+                how: ev.kind === "TARGET HIT" ? `at or under your ${dollarText(target!)} target` : "markdown on a watched item",
+                was: ev.was, lowest: false,
+                sizes: inStock.length ? inStock.map((x) => `${x.length ? `${x.size} ${x.length}` : x.size} ×${x.inventory}`) : [`your size${mine.length > 1 ? "s" : ""}: sold out`],
+                coupon: couponAdvice(price),
+              }, false, d);
+              journal({ t: Date.now(), k: "alert", kind: ev.kind, name: owner.name, sizes: [`${dollarText(price)}${ev.was !== null ? ` (was ${dollarText(ev.was)})` : ""}`] });
+            } catch (err) {
+              console.error(`[anf][ERROR] price alert failed for ${owner.name} — retrying next check:`, (err as Error).message);
+              continue; // keep the old price so it's re-sent
+            }
+          }
+        }
+        if (prev !== price) {
+          prices[pid] = price;
+          pricesDirty = true;
+        }
+      }
     }
     saveState(STATE_NAME, state);
+    if (pricesDirty) {
+      saveState(PRICES_STATE_NAME, prices);
+      pricesDirty = false;
+    }
     if (levelsDirty) {
       saveState(LEVELS_STATE_NAME, levels);
       levelsDirty = false;

@@ -93,6 +93,8 @@ export interface AnfWatch {
   // Ping (priority 3, not the loud restock alert) whenever ANY size's unit count changes,
   // e.g. "M Regular 12 → 11". Default on; set false to only hear about restocks.
   stockChanges?: boolean;
+  // Discord message when the price falls to or under this (and on any markdown of this item).
+  targetPrice?: number;
   // Also search A&F for this item by name, to catch it if it's re-listed as a NEW product
   // (new product id / SKUs). New matches are announced and then watched automatically.
   keywords?: AnfKeywordWatch;
@@ -126,11 +128,16 @@ export interface AnfConfig {
   // Deal hunter: scan whole categories / searches for the best prices (see deals.ts).
   deals?: AnfDealHunt[];
   dealIntervalRangeMinutes?: [number, number]; // a scan every [min, max] minutes (default 20–30)
+  dealFastLaneMinutes?: [number, number] | false; // cheapest-page check between full scans (default 3–6 min; false = off)
+  // Account watcher: your coupons + your bag, Discord only (uses the auto-cart session).
+  accountAlerts?: { discord: string[]; intervalRangeMinutes?: [number, number] };
 }
 
 export interface AnfDealHunt {
   name: string; // "Men's"
-  categories?: string[]; // A&F category ids: 12202 men's, 12204 men's clearance, 12835 men's new arrivals
+  categories?: string[]; // A&F category ids: 12202 men's, 12204 men's clearance, 12835 men's new arrivals,
+  //                         12203 women's, 12205 women's clearance, 12266 women's new arrivals
+  categoryNames?: Record<string, string>; // display names for categories added by link
   search?: string; // and/or a search term ("hoodie")
   departments?: string[]; // e.g. ["men's"] — search results also have women's / kids
   sizes?: string[]; // only deals with one of these in stock, e.g. ["L"] (unset = any size)

@@ -15,6 +15,7 @@ import { AnfParseError } from "./parse";
 import { fetchCollectionsBatch, BATCH_MAX } from "./stockapi";
 import { Health, Pacer, jitter, sleep } from "./monitor";
 import { record as journal } from "./journal";
+import { couponAdvice } from "./coupons";
 import { loadState, saveState } from "../state";
 import { sendAnfDealAlert, sendAnfPromoAlert, type AnfDealItem } from "../notifier";
 import type { AnfCollection, AnfConfig, AnfDealHunt, AnfSku } from "./types";
@@ -29,6 +30,7 @@ const SIZE_RECHECK_MS = 6 * 60 * 60_000; // a deal missing your size is looked a
 const FORGET_AFTER_MS = 30 * 24 * 60 * 60_000; // drop products not seen for a month
 const DEFAULT_MIN_PCT = 60;
 const DEFAULT_RANGE_MIN: [number, number] = [20, 30];
+const DEFAULT_FAST_MIN: [number, number] = [3, 6];
 const STATE_NAME = "anf-deals";
 const SEND_GAP_MS = 2100; // between Discord messages (a webhook allows ~5 per 2 s, ~30/min per channel)
 
@@ -158,7 +160,7 @@ export interface DealCandidate {
   lowest: boolean; // lowest price this hunt has ever seen for it
 }
 
-const KIND_RANK: Record<DealKind, number> = { "PRICE ERROR": 0, "PRICE DROP": 1, "NEW DEAL": 2, DEAL: 3 };
+const KIND_RANK: Record<AnfDealItem["kind"], number> = { "PRICE ERROR": 0, "TARGET HIT": 1, "PRICE DROP": 2, "NEW DEAL": 3, DEAL: 4 };
 
 // Pure: the deals worth confirming this scan. `memory` is this hunt's product memory.
 export function findDeals(hunt: AnfDealHunt, listings: DealListing[], memory: Record<string, DealMemory>, now = Date.now()): DealCandidate[] {
@@ -223,16 +225,17 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
   state.promos ??= {};
   const range = config.dealIntervalRangeMinutes ?? DEFAULT_RANGE_MIN;
   const pacer = new Pacer(range[0] * 60, range[1] * 60);
-  console.log(`[anf][deals] Starting — ${hunts.length} hunt(s), a scan every ${range[0]}–${range[1]} min: ${hunts.map(describeHunt).join(" · ")}`);
+  const fastDesc = config.dealFastLaneMinutes === false ? "" : `, cheapest items every ${(config.dealFastLaneMinutes || DEFAULT_FAST_MIN).join("–")} min`;
+  console.log(`[anf][deals] Starting — ${hunts.length} hunt(s), a full scan every ${range[0]}–${range[1]} min${fastDesc}: ${hunts.map(describeHunt).join(" · ")}`);
 
   const discordOpts = (hunt: AnfDealHunt) => ({ labels: hunt.discord ?? [], username: config.discordUsername, avatarUrl: config.discordAvatarUrl });
 
-  const fetchAll = async (src: { kind: "category" | "search"; id: string }, first: boolean): Promise<DealListing[]> => {
-    const referer = src.kind === "category" ? `${ORIGIN}/shop/us/mens` : `${ORIGIN}/shop/us/search?searchTerm=${encodeURIComponent(src.id)}`;
+  const fetchAll = async (src: { kind: "category" | "search"; id: string }, first: boolean, maxPages = MAX_PAGES): Promise<DealListing[]> => {
+    const referer = src.kind === "category" ? `${ORIGIN}/shop/us` : `${ORIGIN}/shop/us/search?searchTerm=${encodeURIComponent(src.id)}`;
     const root = src.kind === "category" ? "category" : "searchResults";
     const all: DealListing[] = [];
     let total = 1;
-    for (let page = 0; page < Math.min(total, MAX_PAGES); page++) {
+    for (let page = 0; page < Math.min(total, maxPages); page++) {
       if (!first || page > 0) await sleep(jitter(6000, 0.33)); // 4–8 s between pages
       const query = src.kind === "category" ? buildCategoryQuery(src.id, page * ROWS) : buildDealSearchQuery(src.id, page * ROWS);
       const opName = src.kind === "category" ? "CategoryDeals" : "SearchDeals";
@@ -243,7 +246,11 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
     return all;
   };
 
-  const scanHunt = async (hunt: AnfDealHunt, isFirstHunt: boolean): Promise<void> => {
+  // Full scan: every page. Fast lane (between full scans): only page 1 of each section —
+  // the 90 CHEAPEST, since pages are sorted low→high — which is exactly where a price
+  // error or a deep new markdown lands, so those surface in minutes, not half an hour.
+  const scanHunt = async (hunt: AnfDealHunt, isFirstHunt: boolean, fast = false): Promise<void> => {
+    if (fast && !state.hunts[hunt.name]?.initialized) return; // the full scan sets the baseline first
     const t0 = Date.now();
     const sources = [
       ...(hunt.categories ?? []).map((id) => ({ kind: "category" as const, id })),
@@ -252,7 +259,7 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
     const byId = new Map<string, DealListing>();
     let first = isFirstHunt;
     for (const src of sources) {
-      for (const l of await fetchAll(src, first)) if (!byId.has(l.productId)) byId.set(l.productId, l);
+      for (const l of await fetchAll(src, first, fast ? 1 : MAX_PAGES)) if (!byId.has(l.productId)) byId.set(l.productId, l);
       first = false;
     }
     const listings = [...byId.values()].filter((l) => huntCovers(hunt, l));
@@ -266,7 +273,7 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
       const k = l.promo.toLowerCase();
       promosNow.set(k, { text: l.promo, count: (promosNow.get(k)?.count ?? 0) + 1 });
     }
-    for (const [k, { text, count }] of promosNow) {
+    for (const [k, { text, count }] of fast ? [] : promosNow) {
       const last = state.promos[k];
       if (state.promosInitialized && (last === undefined || now - last > 2 * 24 * 60 * 60_000)) {
         console.log(`[anf][deals] NEW PROMO "${text}" on ${count} item(s)`);
@@ -275,7 +282,7 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
       }
       state.promos[k] = now;
     }
-    state.promosInitialized = true;
+    if (!fast) state.promosInitialized = true;
 
     const candidates = hs.initialized ? findDeals(hunt, listings, hs.products, now) : [];
     const firstRunBest = hs.initialized ? [] : findDeals(hunt, listings, {}, now);
@@ -319,7 +326,7 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
       const mem = hs.products[l.productId];
       hs.products[l.productId] = { ...mem, price: best.price, low: Math.min(mem?.low ?? best.price, best.price), seen: now };
     }
-    for (const [id, m] of Object.entries(hs.products)) if (now - m.seen > FORGET_AFTER_MS) delete hs.products[id];
+    if (!fast) for (const [id, m] of Object.entries(hs.products)) if (now - m.seen > FORGET_AFTER_MS) delete hs.products[id];
 
     const items: Array<AnfDealItem & { productId: string }> = confirmed.map(({ c, skus, col }) => {
       const cw = col.colorways.find((x) => x.productId === c.listing.productId);
@@ -339,6 +346,7 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
         was: c.was,
         lowest: hs.initialized && c.lowest && c.was !== null,
         sizes: skus.map((s) => `${s.length ? `${s.size} ${s.length}` : s.size} ×${s.inventory}`),
+        coupon: couponAdvice(c.price),
       };
     });
 
@@ -365,17 +373,18 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
       hs.initialized = true;
     }
     saveState(STATE_NAME, state);
+    if (fast && sent === 0) return; // the fast lane only logs when it finds something
     console.log(
-      `[anf][deals] "${hunt.name}": ${listings.length} products in ${Math.round((Date.now() - t0) / 1000)}s · ${atThreshold} deal(s) at your threshold · ${toConfirm.length} checked for your size · ${sent} sent`
+      `[anf][deals]${fast ? "[fast]" : ""} "${hunt.name}": ${listings.length} products in ${Math.round((Date.now() - t0) / 1000)}s · ${atThreshold} deal(s) at your threshold · ${toConfirm.length} checked for your size · ${sent} sent`
     );
   };
 
-  const tick = async () => {
+  const tick = async (fast: boolean) => {
     let firstHunt = true;
     for (const hunt of hunts) {
       if (health.paused(hunt.name)) continue;
       try {
-        await scanHunt(hunt, firstHunt);
+        await scanHunt(hunt, firstHunt, fast);
         await health.ok(hunt.name);
       } catch (err) {
         await health.failed(hunt.name, err, client, `deal hunt "${hunt.name}"`);
@@ -386,18 +395,24 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
   };
 
   await sleep(jitter(90_000)); // let the restock monitor settle first
+  const fastRange = config.dealFastLaneMinutes === false ? null : (config.dealFastLaneMinutes ?? DEFAULT_FAST_MIN);
+  const fastPacer = fastRange ? new Pacer(fastRange[0] * 60, fastRange[1] * 60) : null;
+  let nextFull = 0;
   for (;;) {
+    const full = Date.now() >= nextFull;
     try {
-      await tick();
+      await tick(!full);
     } catch (err) {
       console.error("[anf][ERROR] deal hunt crashed:", err);
     }
-    await sleep(pacer.nextMs());
+    if (full) nextFull = Date.now() + pacer.nextMs();
+    const untilFull = Math.max(0, nextFull - Date.now());
+    await sleep(fastPacer ? Math.min(fastPacer.nextMs(), untilFull) : untilFull);
   }
 }
 
 export function describeHunt(h: AnfDealHunt): string {
-  const where = [...(h.categories ?? []).map((c) => CATEGORY_NAMES[c] ?? `category ${c}`), ...(h.search ? [`search "${h.search}"`] : [])].join(" + ");
+  const where = [...(h.categories ?? []).map((c) => h.categoryNames?.[c] ?? CATEGORY_NAMES[c] ?? `category ${c}`), ...(h.search ? [`search "${h.search}"`] : [])].join(" + ");
   const rule = [`${h.minPercentOff ?? DEFAULT_MIN_PCT}%+ off`, ...(h.maxPrice !== undefined ? [`or ≤ ${fmt(h.maxPrice)}`] : [])].join(" ");
   const sizes = h.sizes?.length ? ` in ${h.sizes.join("/")}${h.lengths?.length ? ` ${h.lengths.join("/")}` : ""}` : " any size";
   return `${h.name}: ${where}, ${rule}${sizes}`;
@@ -409,4 +424,7 @@ export const CATEGORY_NAMES: Record<string, string> = {
   "12204": "men's clearance",
   "12835": "men's new arrivals",
   "6570709": "men's tops",
+  "12203": "women's",
+  "12205": "women's clearance",
+  "12266": "women's new arrivals",
 };

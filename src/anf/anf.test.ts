@@ -341,7 +341,7 @@ test("bag: lines with sku, orderItemId, quantity; HTML entities in names decoded
   });
   assert.equal(lines.length, 2);
   assert.equal(lines[0].name, '5" 3-Pack Boxer Briefs');
-  assert.deepEqual(lines[1], { shortSku: "669193115", orderItemId: "2", quantity: 1, name: "Home Alone Crew Sweatshirt", size: "L", color: "Black", soldOut: false });
+  assert.deepEqual(lines[1], { shortSku: "669193115", orderItemId: "2", quantity: 1, name: "Home Alone Crew Sweatshirt", size: "L", color: "Black", soldOut: false, productId: "", collectionId: "", kicId: "", price: null, originalPrice: null, finalSale: false });
   // Real reply 2026-11-29: A&F accepted adding Home Alone at 0 stock and badged the line Sold Out.
   const soldOut = parseBag({ data: { bagItems: { items: [
     { item: { headers: { badgeStatusMessage: { key: "CAT_SOLDOUT", value: "Sold Out" }, headerMessage: "soldOut" },
@@ -1002,4 +1002,114 @@ test("deal hunter: only your sizes in stock count, and the push reads clearly", 
   assert.equal(err.color, 0xe74c3c);
   const first = (buildAnfDealDiscordPayload("Men's", { ...item, kind: "DEAL" }, {}, true) as any).embeds[0];
   assert.match(first.author.name, /already on sale when the hunt started/);
+});
+
+import { parseBagDetails, parseCouponExpiry, parseCouponOffer, parseCoupons, type AnfCoupon } from "./account";
+import { applyCoupon, couponAdvice } from "./coupons";
+import { bagEvents, couponEvents, rememberBag, rememberCoupons, type AccountWatchState } from "./accountwatch";
+import { lowestPrice, watchPriceEvent } from "./monitor";
+import { categoryFromPage } from "./category";
+import { buildAnfAccountDiscordPayload } from "../notifier";
+
+const liveCoupon = (over: Partial<AnfCoupon> = {}): AnfCoupon => ({
+  id: "c1", kind: "Promotion", title: "Just for you", description: "$20 off $99+ Almost Everything*", badge: "$20",
+  expiresText: "Exp: 01/06/2027 11:59pm EST", expiresAt: Date.UTC(2027, 0, 7, 4, 59), exclusionUrl: "https://www.abercrombie.com/shop/LegalTerms?x=1",
+  offer: { amountOff: 20, minSpend: 99 }, ...over,
+});
+
+test("coupons: A&F's My Rewards reply → what each coupon takes off, and when it expires", () => {
+  assert.deepEqual(parseCouponOffer("$20 off $99+ Almost Everything*"), { amountOff: 20, minSpend: 99 });
+  assert.deepEqual(parseCouponOffer("$15 off $75 or more"), { amountOff: 15, minSpend: 75 });
+  assert.deepEqual(parseCouponOffer("25% off your purchase"), { percentOff: 25 });
+  assert.deepEqual(parseCouponOffer("$10 Reward"), { amountOff: 10 });
+  assert.deepEqual(parseCouponOffer("Free shipping"), {});
+  assert.equal(parseCouponExpiry("Exp: 01/06/2027 11:59pm EST"), Date.UTC(2027, 0, 7, 4, 59), "11:59 PM Eastern (EST)");
+  assert.equal(parseCouponExpiry("Exp: 07/04/2027 11:59pm EDT"), Date.UTC(2027, 6, 5, 3, 59), "summer = EDT (UTC-4)");
+  assert.equal(parseCouponExpiry("no date"), null);
+  // Live reply shape (2026-12-13).
+  const list = parseCoupons([{ data: { coupons: [{
+    id: "X1", title: { key: "LOYALTY_JUSTFORYOU_HEADER", value: "Just for you" }, description: { key: "LOYALTY_JUSTFORYOU", value: "$20 off $99+ Almost Everything*" },
+    badge: "$20", expiration: { key: "LOYALTY_EXP", value: "Exp: 01/06/2027 11:59pm EST" }, exclusionLink: "/shop/LegalTerms?LEGAL_KEY=X", legalText: null, __typename: "Promotion",
+  }] } }]);
+  assert.equal(list.length, 1);
+  assert.deepEqual([list[0].kind, list[0].description, list[0].offer, list[0].exclusionUrl], ["Promotion", "$20 off $99+ Almost Everything*", { amountOff: 20, minSpend: 99 }, "https://www.abercrombie.com/shop/LegalTerms?LEGAL_KEY=X"]);
+  assert.throws(() => parseCoupons([{ errors: [{ message: "signed out" }] }]), /no list: signed out/);
+});
+
+test("coupon math: the price after your coupon, or how much more you need", () => {
+  const c = liveCoupon();
+  assert.deepEqual(applyCoupon(120, c), { after: 100 });
+  assert.deepEqual(applyCoupon(37.18, c), { short: 61.82 });
+  assert.deepEqual(applyCoupon(80, liveCoupon({ offer: { percentOff: 25 } })), { after: 60 });
+  assert.equal(couponAdvice(120, [c]), '🎟️ $100 with your "$20 off $99+ Almost Everything*" coupon (unless the item is excluded)');
+  assert.equal(couponAdvice(37.18, [c]), '🎟️ Add $61.82 more to use your "$20 off $99+ Almost Everything*" coupon');
+  assert.equal(couponAdvice(50, []), null);
+  // The coupon that saves the most wins.
+  assert.match(couponAdvice(120, [c, liveCoupon({ id: "c2", description: "30% off", offer: { percentOff: 30 } })])!, /\$84 with your "30% off"/);
+});
+
+test("account watch: coupons are posted once, warned before expiry; bag markdowns / sold out / coupon unlocked", () => {
+  const now = Date.UTC(2027, 0, 1);
+  const st: AccountWatchState = { coupons: {}, couponList: [], couponsInitialized: false, bag: {}, bagInitialized: false, unlocked: {} };
+  const c = liveCoupon();
+  assert.deepEqual(couponEvents([c], st, now).map((e) => e.type), ["YOUR COUPON"], "first look: every current coupon, once");
+  rememberCoupons(st, [c], now);
+  assert.deepEqual(couponEvents([c], st, now), [], "nothing new");
+  assert.deepEqual(couponEvents([c, liveCoupon({ id: "c2" })], st, now).map((e) => e.type), ["NEW COUPON"]);
+  const in2days = Date.UTC(2027, 0, 5, 4, 59);
+  const exp = couponEvents([c], st, in2days);
+  assert.deepEqual(exp.map((e) => [e.type, (e as any).when]), [["COUPON EXPIRING", "in 3 days"]]);
+  st.coupons.c1.warned.push("3d");
+  assert.deepEqual(couponEvents([c], st, in2days), [], "3-day warning sent once");
+  assert.equal((couponEvents([c], st, Date.UTC(2027, 0, 6, 12)) [0] as any).when, "within 24 hours");
+
+  const line = (sku: string, price: number, soldOut = false) => ({
+    shortSku: sku, orderItemId: "o", quantity: 1, name: `Item ${sku}`, size: "L", color: "Navy", soldOut, productId: "p", collectionId: "c", kicId: "KIC_1",
+    price, originalPrice: 45, finalSale: false,
+  });
+  const bag1 = { lines: [line("a", 22.75), line("b", 14.43)], subtotal: 37.18, toFreeShipping: 61.82, promos: [] };
+  assert.deepEqual(bagEvents(bag1, st, [c]), [], "first look at the bag: baseline only");
+  rememberBag(st, bag1, [c]);
+  const bag2 = { lines: [line("a", 18), line("b", 14.43, true), line("new", 70)], subtotal: 102.43, toFreeShipping: null, promos: [] };
+  assert.deepEqual(bagEvents(bag2, st, [c]).map((e) => e.type), ["BAG PRICE DROP", "BAG SOLD OUT", "COUPON UNLOCKED"]);
+  rememberBag(st, bag2, [c]);
+  assert.deepEqual(bagEvents(bag2, st, [c]), [], "unlocked once, not every check");
+  const msg = buildAnfAccountDiscordPayload({ type: "BAG PRICE DROP", line: line("a", 18), was: 22.75 }, {}) as any;
+  assert.equal(msg.embeds[0].title, "📉 Price drop in your bag: Item a — $18.00");
+  assert.match(msg.embeds[0].description, /was \$22\.75 · 60% off \$45/);
+  const cmsg = buildAnfAccountDiscordPayload({ type: "YOUR COUPON", coupon: c }, {}) as any;
+  assert.equal(cmsg.embeds[0].title, "🎟️ Your coupon: $20 off $99+ Almost Everything*");
+  assert.match(cmsg.embeds[0].description, /Exp: 01\/06\/2027[\s\S]*\$99\+[\s\S]*\[Exclusions\]/);
+});
+
+test("bag details: prices, subtotal, free-shipping gap and applied promos from the bag query", () => {
+  const d = parseBagDetails({ data: {
+    bagItems: { items: [{ item: { headers: {}, productContent: {
+      name: "Premium Heavyweight 2.0 Tee", size: "L", color: "Sapphire", shortSku: "1", orderItemId: "9", quantity: 1, productId: "63766928", collectionId: "707731",
+      kicId: "KIC_1", isFinalSale: false, productPrice: { originalPrice: "$45", discountPrice: "$22.75", originalUSD: 45, discountUSD: 22.75 },
+    } } }] },
+    orderTotals: { subTotalFmt: "$37.18" }, freeShippingProgressInfo: { isVisible: true, amountToFreeShipping: "61.82" },
+    promoInfo: [{ promotionCode: "FITSAF", shortDesc: "FITSAF", amount: "-6.56" }],
+  } });
+  assert.deepEqual([d.lines[0].price, d.lines[0].originalPrice, d.subtotal, d.toFreeShipping], [22.75, 45, 37.18, 61.82]);
+  assert.deepEqual(d.promos, [{ code: "FITSAF", desc: "FITSAF", amount: 6.56 }]);
+});
+
+test("watched-item prices: markdowns and your target; the first price is only a baseline", () => {
+  assert.equal(watchPriceEvent(undefined, 85), null);
+  assert.deepEqual(watchPriceEvent(undefined, 55, 60), { kind: "TARGET HIT", was: null }, "already under your target when you set it");
+  assert.equal(watchPriceEvent(85, 85, 60), null);
+  assert.equal(watchPriceEvent(63.75, 85), null, "a price going UP isn't sent");
+  assert.deepEqual(watchPriceEvent(85, 63.75), { kind: "PRICE DROP", was: 85 });
+  assert.deepEqual(watchPriceEvent(85, 59, 60), { kind: "TARGET HIT", was: 85 });
+  assert.deepEqual(watchPriceEvent(59, 50, 60), { kind: "PRICE DROP", was: 59 }, "already under target: further drops are plain drops");
+  const s = (price: string, memberPrice: string | null) => ({ price, memberPrice }) as AnfSku;
+  assert.equal(lowestPrice([s("$85", null), s("$85", "$72.25")]), 72.25, "the app price counts");
+  assert.equal(lowestPrice([]), null);
+});
+
+test("a pasted A&F category link → its category id", () => {
+  const html = `<title>Men's Jeans &amp; Denim | Abercrombie &amp; Fitch</title><script>"ROOT_QUERY": {"category({\\"categoryId\\":\\"12236\\",\\"facet\\":[]})": {"productTotalCount": 75}}</script>`;
+  assert.deepEqual(categoryFromPage(html), { id: "12236", name: "Men's Jeans & Denim", products: 75 });
+  assert.equal(categoryFromPage("<title>Shirt</title>"), null);
 });

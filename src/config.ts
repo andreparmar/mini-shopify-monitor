@@ -36,9 +36,30 @@ function validateDeals(anf: AnfConfig): void {
     if (h.minPercentOff !== undefined && !(Number.isFinite(h.minPercentOff) && h.minPercentOff >= 0 && h.minPercentOff <= 100)) throw new Error(`${label}: minPercentOff must be 0-100`);
     if (h.maxPrice !== undefined && !(Number.isFinite(h.maxPrice) && h.maxPrice > 0)) throw new Error(`${label}: maxPrice must be a dollar amount`);
   }
+  for (const h of anf.deals) {
+    if (h.categoryNames !== undefined && (typeof h.categoryNames !== "object" || Object.values(h.categoryNames).some((v) => typeof v !== "string"))) {
+      throw new Error(`anf.deals "${h.name}": categoryNames must map category ids to names`);
+    }
+  }
+  const fl = anf.dealFastLaneMinutes;
+  if (fl !== undefined && fl !== false && !(Array.isArray(fl) && fl.length === 2 && fl[0] >= 2 && fl[1] > fl[0] && fl[1] <= 60)) {
+    throw new Error("anf.dealFastLaneMinutes must be [min, max] minutes (at least 2) or false");
+  }
   const r = anf.dealIntervalRangeMinutes;
   if (r !== undefined && !(Array.isArray(r) && r.length === 2 && r[0] >= 10 && r[1] > r[0] && r[1] <= 240)) {
     throw new Error("anf.dealIntervalRangeMinutes must be [min, max] minutes, at least 10 (keeps the scan gentle on A&F)");
+  }
+}
+
+function validateAccountAlerts(anf: AnfConfig): void {
+  const a = anf.accountAlerts;
+  if (a === undefined) return;
+  if (!a || !Array.isArray(a.discord) || a.discord.length === 0 || a.discord.some((d) => !/^[A-Z0-9_]+$/.test(d))) {
+    throw new Error('anf.accountAlerts.discord must list Discord webhook labels, e.g. ["PRICE_DEALS"]');
+  }
+  const r = a.intervalRangeMinutes;
+  if (r !== undefined && !(Array.isArray(r) && r.length === 2 && r[0] >= 10 && r[1] > r[0] && r[1] <= 240)) {
+    throw new Error("anf.accountAlerts.intervalRangeMinutes must be [min, max] minutes, at least 10");
   }
 }
 
@@ -74,6 +95,7 @@ function validateAnf(anf: AnfConfig | undefined): void {
   }
   checkRange(anf.intervalRangeSeconds, "intervalRangeSeconds", 20);
   validateDeals(anf);
+  validateAccountAlerts(anf);
   checkRange(anf.storeIntervalRangeSeconds, "storeIntervalRangeSeconds", 60);
   if (anf.cacheBust !== undefined && typeof anf.cacheBust !== "boolean") {
     throw new Error("anf.cacheBust must be a boolean");
@@ -97,6 +119,9 @@ function validateAnf(anf: AnfConfig | undefined): void {
     }
     if (w.autoCart !== undefined && typeof w.autoCart !== "boolean") {
       throw new Error(`${label} autoCart must be true or false`);
+    }
+    if (w.targetPrice !== undefined && !(Number.isFinite(w.targetPrice) && w.targetPrice > 0)) {
+      throw new Error(`${label} targetPrice must be a dollar amount`);
     }
     if (w.stockChanges !== undefined && typeof w.stockChanges !== "boolean") {
       throw new Error(`${label} stockChanges must be true or false`);

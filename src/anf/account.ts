@@ -82,12 +82,33 @@ export const BAG_QUERY = `query FetchMiniBag {
           shortSku
           orderItemId
           quantity
+          productId
+          collectionId
+          kicId
+          isFinalSale
+          productPrice { description originalPrice discountPrice priceFlag originalUSD discountUSD }
+          promotions { shortDesc amount }
           __typename
         }
         __typename
       }
       __typename
     }
+    __typename
+  }
+  orderTotals { subTotalFmt }
+  freeShippingProgressInfo { isVisible amountToFreeShipping }
+  promoInfo { promotionCode shortDesc amount isRewardPromo }
+}
+`;
+
+// Your account's coupons and rewards — the query behind A&F's "My Rewards" page (captured
+// 2026-11-28; returned a live "$20 off $99+" offer on 2026-12-13). Rewards = loyalty cash /
+// birthday; Promotions = offers on your account ("Just for you").
+export const COUPONS_QUERY = `query MY_REWARDS_DATA_QUERY {
+  coupons {
+    ... on Reward { id title { key value } description { key value } badge expiration { key value } exclusionLink __typename }
+    ... on Promotion { id title { key value } description { key value } badge expiration { key value } exclusionLink __typename }
     __typename
   }
 }
@@ -168,6 +189,104 @@ export interface AnfBagLine {
   // and marks the line "Sold Out" (badge CAT_SOLDOUT / headerMessage "soldOut") — such a
   // line can't be checked out, so it never counts as "in your bag".
   soldOut: boolean;
+  productId: string;
+  collectionId: string;
+  kicId: string;
+  price: number | null; // what one unit costs now (sale price if marked down)
+  originalPrice: number | null;
+  finalSale: boolean;
+}
+
+export interface AnfBagDetails {
+  lines: AnfBagLine[];
+  subtotal: number | null;
+  toFreeShipping: number | null; // $ more for free shipping (null = already free / not shown)
+  promos: Array<{ code: string; desc: string; amount: number | null }>; // promos A&F applied to the bag
+}
+
+const usd = (v: unknown): number | null => {
+  if (v === null || v === undefined || v === "") return null;
+  const n = typeof v === "number" ? v : Number(String(v).replace(/[^0-9.]/g, ""));
+  return Number.isFinite(n) && String(v).match(/\d/) ? n : null;
+};
+
+export function parseBagDetails(json: any): AnfBagDetails {
+  const r = first(json);
+  const d = r?.data ?? {};
+  return {
+    lines: parseBag(json),
+    subtotal: usd(d.orderTotals?.subTotalFmt),
+    toFreeShipping: d.freeShippingProgressInfo?.isVisible ? usd(d.freeShippingProgressInfo?.amountToFreeShipping) : null,
+    promos: (Array.isArray(d.promoInfo) ? d.promoInfo : []).map((p: any) => ({ code: String(p?.promotionCode ?? ""), desc: String(p?.shortDesc ?? ""), amount: usd(p?.amount) })),
+  };
+}
+
+export interface AnfCoupon {
+  id: string;
+  kind: "Reward" | "Promotion";
+  title: string; // "Just for you"
+  description: string; // "$20 off $99+ Almost Everything*"
+  badge: string; // "$20"
+  expiresText: string; // "Exp: 01/06/2027 11:59pm EST"
+  expiresAt: number | null;
+  exclusionUrl: string | null;
+  offer: AnfCouponOffer;
+}
+
+export interface AnfCouponOffer {
+  amountOff?: number; // $ off
+  percentOff?: number; // % off
+  minSpend?: number; // only on a bag of at least this
+}
+
+// "$20 off $99+", "$15 off $75 or more", "25% off", "$10 Reward" → what it takes off.
+export function parseCouponOffer(text: string): AnfCouponOffer {
+  const t = text.replace(/,/g, "");
+  const out: AnfCouponOffer = {};
+  const pct = /(\d{1,2})\s*%\s*off/i.exec(t);
+  const amt = /\$\s*(\d+(?:\.\d+)?)\s*(?:off|reward|in\s+rewards?)/i.exec(t);
+  const min = /(?:off|on)\s+(?:your\s+)?(?:purchase\s+of\s+|orders?\s+of\s+)?\$\s*(\d+(?:\.\d+)?)\s*(?:\+|or\s+more|and\s+up)/i.exec(t);
+  if (pct) out.percentOff = Number(pct[1]);
+  else if (amt) out.amountOff = Number(amt[1]);
+  if (min) out.minSpend = Number(min[1]);
+  return out;
+}
+
+// "Exp: 01/06/2027 11:59pm EST" → epoch ms (A&F's times are US Eastern).
+export function parseCouponExpiry(text: string): number | null {
+  const m = /(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s+(\d{1,2}):(\d{2})\s*(am|pm))?/i.exec(text);
+  if (!m) return null;
+  let h = m[4] ? Number(m[4]) % 12 : 23;
+  if (m[6]?.toLowerCase() === "pm") h += 12;
+  const min = m[5] ? Number(m[5]) : 59;
+  const utc = Date.UTC(Number(m[3]), Number(m[1]) - 1, Number(m[2]), h, min);
+  // Eastern is UTC-5 (EST) or UTC-4 (EDT, mid-March to early November).
+  const month = Number(m[1]);
+  const offsetH = month > 3 && month < 11 ? 4 : 5;
+  return utc + offsetH * 3600_000;
+}
+
+export function parseCoupons(json: any): AnfCoupon[] {
+  const r = first(json);
+  const list = r?.data?.coupons;
+  if (!Array.isArray(list)) throw new Error(`coupons reply had no list${errorText(r?.errors) ? `: ${errorText(r.errors)}` : ""}`);
+  return list
+    .filter((c: any) => c?.id)
+    .map((c: any) => {
+      const description = String(c.description?.value ?? "").trim();
+      const expiresText = String(c.expiration?.value ?? "").trim();
+      return {
+        id: String(c.id),
+        kind: c.__typename === "Reward" ? ("Reward" as const) : ("Promotion" as const),
+        title: String(c.title?.value ?? "").trim(),
+        description,
+        badge: String(c.badge ?? "").trim(),
+        expiresText,
+        expiresAt: parseCouponExpiry(expiresText),
+        exclusionUrl: c.exclusionLink ? (String(c.exclusionLink).startsWith("http") ? String(c.exclusionLink) : `${ORIGIN}${c.exclusionLink}`) : null,
+        offer: parseCouponOffer(`${description} ${c.badge ?? ""}`),
+      };
+    });
 }
 
 export function parseBag(json: any): AnfBagLine[] {
@@ -188,6 +307,12 @@ export function parseBag(json: any): AnfBagLine[] {
         h.headerMessage === "soldOut" ||
         h.badgeStatusMessage?.key === "CAT_SOLDOUT" ||
         /sold\s*out/i.test(String(h.badgeStatusMessage?.value ?? "")),
+      productId: String(p.productId ?? ""),
+      collectionId: String(p.collectionId ?? ""),
+      kicId: String(p.kicId ?? ""),
+      price: usd(p.productPrice?.discountUSD) ?? usd(p.productPrice?.discountPrice) ?? usd(p.productPrice?.originalUSD) ?? usd(p.productPrice?.originalPrice),
+      originalPrice: usd(p.productPrice?.originalUSD) ?? usd(p.productPrice?.originalPrice),
+      finalSale: p.isFinalSale === true,
     }));
 }
 
@@ -364,6 +489,11 @@ export class AnfAccount {
   }
 
   async bag(): Promise<AnfBagLine[]> {
+    return (await this.bagDetails()).lines;
+  }
+
+  // The bag with prices, subtotal, free-shipping progress and applied promos (read-only).
+  async bagDetails(): Promise<AnfBagDetails> {
     const json = await this.client.postJson(
       CHECKOUT_BFF,
       { operationName: "FetchMiniBag", variables: {}, query: BAG_QUERY },
@@ -371,7 +501,18 @@ export class AnfAccount {
       "FetchMiniBag",
       CHECKOUT_HEADERS
     );
-    return parseBag(json);
+    return parseBagDetails(json);
+  }
+
+  // Your coupons and rewards (read-only).
+  async coupons(): Promise<AnfCoupon[]> {
+    const json = await this.client.postJson(
+      CUSTOMER_BFF,
+      [{ operationName: "MY_REWARDS_DATA_QUERY", variables: {}, query: COUPONS_QUERY }],
+      `${ORIGIN}/shop/us/my-account/rewards`,
+      "MY_REWARDS_DATA_QUERY"
+    );
+    return parseCoupons(json);
   }
 
   // Adds each SKU (qty each) to the account's bag, skipping any already in it so a

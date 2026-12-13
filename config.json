@@ -120,6 +120,11 @@
     "dealIntervalRangeMinutes": [
       20,
       30
-    ]
+    ],
+    "accountAlerts": {
+      "discord": [
+        "PRICE_DEALS"
+      ]
+    }
   }
 }
