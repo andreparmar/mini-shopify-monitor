@@ -237,6 +237,14 @@ export function sizesInStock(hunt: AnfDealHunt, productId: string, col: AnfColle
 interface HuntState {
   products: Record<string, DealMemory>;
   initialized: boolean;
+  sources?: string; // the sections/search this baseline was built from (see huntSourcesKey)
+}
+
+// What a hunt scans. When it changes (a section added, a new search), the hunt goes back to
+// a first scan: what's already on sale in the new section posts quietly (no @everyone), and
+// anything already posted is skipped (it keeps its `alerted` price).
+export function huntSourcesKey(h: AnfDealHunt): string {
+  return JSON.stringify([[...(h.categories ?? [])].sort(), h.search?.trim().toLowerCase() ?? "", [...(h.departments ?? [])].sort()]);
 }
 interface DealsState {
   hunts: Record<string, HuntState>;
@@ -279,6 +287,13 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
   // the 90 CHEAPEST, since pages are sorted low→high — which is exactly where a price
   // error or a deep new markdown lands, so those surface in minutes, not half an hour.
   const scanHunt = async (hunt: AnfDealHunt, isFirstHunt: boolean, fast = false): Promise<void> => {
+    const sourcesKey = huntSourcesKey(hunt);
+    const prior = state.hunts[hunt.name];
+    if (prior && prior.sources !== sourcesKey) {
+      if (prior.initialized) console.log(`[anf][deals] "${hunt.name}": sections changed — the next full scan posts what's already on sale there (quietly)`);
+      prior.initialized = false;
+      prior.sources = sourcesKey;
+    }
     if (fast && !state.hunts[hunt.name]?.initialized) return; // the full scan sets the baseline first
     const t0 = Date.now();
     const sources = [
@@ -292,7 +307,7 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
       first = false;
     }
     const listings = [...byId.values()].filter((l) => huntCovers(hunt, l));
-    const hs = (state.hunts[hunt.name] ??= { products: {}, initialized: false });
+    const hs = (state.hunts[hunt.name] ??= { products: {}, initialized: false, sources: sourcesKey });
     const now = Date.now();
 
     // New "extra % off in bag" style promos, site-wide (once per promo; again if it returns after 2 days).
@@ -314,7 +329,13 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
     if (!fast) state.promosInitialized = true;
 
     const candidates = hs.initialized ? findDeals(hunt, listings, hs.products, now) : [];
-    const firstRunBest = hs.initialized ? [] : findDeals(hunt, listings, {}, now);
+    // A first scan posts everything on sale — except what was already posted at this price.
+    const firstRunBest = hs.initialized
+      ? []
+      : findDeals(hunt, listings, {}, now).filter((c) => {
+          const sentAt = hs.products[c.listing.productId]?.alerted;
+          return sentAt === undefined || c.price < sentAt * 0.97;
+        });
     const atThreshold = (hs.initialized ? candidates : firstRunBest).length;
 
     // Confirm the top deals against the live stock API: exact price, and your size in stock.

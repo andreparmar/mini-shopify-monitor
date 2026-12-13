@@ -902,7 +902,7 @@ test("a product group A&F no longer has (collectionApiSuccess=false) is its own 
   assert.throws(() => parseCol2({ data: { collection: { collectionApiSuccess: true, collection: { skus: [] } } } }, "1", "2", () => undefined), (e: Error) => !(e instanceof AnfCollectionGoneError));
 });
 
-import { bagPercent, bestPrice, buildCategoryQuery, findDeals, huntCovers, money, parseDealListing, parseDealPage, percentOff, sizesInStock, isBottom, huntSizesFor, everyoneReason, type DealListing } from "./deals";
+import { bagPercent, bestPrice, buildCategoryQuery, findDeals, huntCovers, money, parseDealListing, parseDealPage, percentOff, sizesInStock, isBottom, huntSizesFor, everyoneReason, huntSourcesKey, type DealListing } from "./deals";
 import { buildAnfDealDiscordPayload, productImage, type AnfDealItem } from "../notifier";
 
 test("deal hunter: reads A&F's catalog prices, incl. clearance + extra % off in bag and app prices", () => {
@@ -1171,4 +1171,11 @@ test("every product embed uses the large image, never a thumbnail", () => {
   assert.equal(e.image.url, deal.imageUrl);
   assert.equal(e.thumbnail, undefined);
   assert.deepEqual(productImage(""), {}, "no picture = no image block");
+});
+
+test("a hunt's sources key changes when a section is added, not when it's reordered", () => {
+  const a = huntSourcesKey({ name: "h", categories: ["12835", "6570709"] });
+  assert.equal(huntSourcesKey({ name: "h", categories: ["6570709", "12835"] }), a);
+  assert.notEqual(huntSourcesKey({ name: "h", categories: ["6570709", "12835", "12204"] }), a);
+  assert.equal(huntSourcesKey({ name: "h", categories: ["12835", "6570709"], sizes: ["M"] }), a, "sizes don't reset the hunt");
 });
