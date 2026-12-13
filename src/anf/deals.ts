@@ -276,6 +276,7 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
 
     const candidates = hs.initialized ? findDeals(hunt, listings, hs.products, now) : [];
     const firstRunBest = hs.initialized ? [] : findDeals(hunt, listings, {}, now);
+    const atThreshold = (hs.initialized ? candidates : firstRunBest).length;
 
     // Confirm the top deals against the live stock API: exact price, and your size in stock.
     const toConfirm = (hs.initialized ? candidates : firstRunBest).slice(0, MAX_CONFIRMS);
@@ -355,7 +356,7 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
     }
     saveState(STATE_NAME, state);
     console.log(
-      `[anf][deals] "${hunt.name}": ${listings.length} products in ${Math.round((Date.now() - t0) / 1000)}s · ${(hs.initialized ? candidates : firstRunBest).length} deal(s) at your threshold · ${toConfirm.length} checked for your size · ${items.length} sent`
+      `[anf][deals] "${hunt.name}": ${listings.length} products in ${Math.round((Date.now() - t0) / 1000)}s · ${atThreshold} deal(s) at your threshold · ${toConfirm.length} checked for your size · ${items.length} sent`
     );
   };
 
