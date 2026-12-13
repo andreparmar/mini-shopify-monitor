@@ -647,6 +647,27 @@ export function describeDeal(d: AnfDealItem): string[] {
   ];
 }
 
+// Sizes in a natural order (XS → XXXL, then waist numbers), one per line.
+const SIZE_ORDER = ["XXS", "XS", "S", "M", "L", "XL", "XXL", "XXXL"];
+export function sortSizeLines(lines: string[]): string[] {
+  const rank = (l: string) => {
+    const size = l.split(/\s|×/)[0].toUpperCase();
+    const i = SIZE_ORDER.indexOf(size);
+    return i >= 0 ? i : 100 + (Number(size) || 0);
+  };
+  return [...lines].sort((x, y) => rank(x) - rank(y) || x.localeCompare(y));
+}
+const sizeLine = (l: string) => {
+  const m = /^(.*?)\s*×(\d+)$/.exec(l);
+  return m ? `**${m[1]}** — ${m[2]} left` : l;
+};
+
+// Deal layout (owner's ask 2026-12-13: scannable, in fields):
+//   A&F Deal Hunt · Men's Deals              (author)
+//   YPB neoKNIT MAX Full-Zip Hoodie          (title → opens the A&F app)
+//   🆕 NEW DEAL · Evening Gray               (description)
+//   Price $38.24 | Was $100 | Off 62%        (inline fields)
+//   How you get it · In stock · Coupon · Links
 export function buildAnfDealDiscordPayload(
   huntName: string,
   d: AnfDealItem,
@@ -655,22 +676,34 @@ export function buildAnfDealDiscordPayload(
   now = new Date()
 ): Record<string, unknown> {
   const label = d.kind === "PRICE ERROR" ? "POSSIBLE PRICE ERROR" : d.kind;
+  const appLink = anfAppLink({ collectionId: d.collectionId, kicId: d.kicId, pdpUrl: d.pdpUrl, imageUrl: d.imageUrl, name: d.name });
+  const fields: Array<{ name: string; value: string; inline: boolean }> = [
+    { name: "Price", value: `**${dealMoney(d.price)}**`, inline: true },
+    { name: d.was !== null ? "Was" : "Original", value: d.was !== null ? `~~${dealMoney(d.was)}~~` : d.original ? `~~${dealMoney(d.original)}~~` : "—", inline: true },
+    { name: "Off", value: d.pct ? `**${d.pct}%**` : "—", inline: true },
+    { name: "How you get it", value: d.how.replace(/^./, (c) => c.toUpperCase()), inline: false },
+    { name: "In stock", value: clampField(sortSizeLines(d.sizes).map(sizeLine), "—"), inline: false },
+  ];
+  if (d.coupon) fields.push({ name: "Coupon", value: d.coupon.replace(/^🎟️\s*/, ""), inline: false });
+  fields.push({ name: "Links", value: `[Open in the A&F app](${appLink}) · [Web](${d.pdpUrl})`, inline: false });
+  const tags = [
+    `${DEAL_ICON[d.kind]} **${label}**`,
+    d.color ? titleCase(d.color) : "",
+    d.lowest ? "📉 lowest price yet" : "",
+    firstScan ? "already on sale when the hunt started" : "",
+  ].filter(Boolean);
   return {
     username: (opts.username || "Abercrombie & Fitch").slice(0, 80),
     ...(opts.avatarUrl ? { avatar_url: opts.avatarUrl } : {}),
     allowed_mentions: { parse: [] },
     embeds: [
       {
-        author: { name: `A&F deal hunt · ${huntName}${firstScan ? " · already on sale when the hunt started" : ""}`.slice(0, 256) },
-        title: `${DEAL_ICON[d.kind]} ${d.name} — ${dealMoney(d.price)}`.slice(0, 256),
-        url: anfAppLink({ collectionId: d.collectionId, kicId: d.kicId, pdpUrl: d.pdpUrl, imageUrl: d.imageUrl, name: d.name }),
-        description: [
-          `**${label}**${d.color ? ` · ${titleCase(d.color)}` : ""}`,
-          ...describeDeal(d),
-          `[Open on the web](${d.pdpUrl})`,
-          ...(d.kind === "PRICE ERROR" ? ["Price errors get fixed (or orders cancelled) fast — check out right away if you want it."] : []),
-        ].join("\n").slice(0, 4096),
+        author: { name: `A&F Deal Hunt · ${huntName}`.slice(0, 256) },
+        title: d.name.slice(0, 256),
+        url: appLink,
+        description: [tags.join(" · "), ...(d.kind === "PRICE ERROR" ? ["⚠️ Price errors get fixed or cancelled fast — check out now if you want it."] : [])].join("\n").slice(0, 4096),
         color: DEAL_COLOR[d.kind],
+        fields,
         ...(d.imageUrl ? { thumbnail: { url: d.imageUrl } } : {}),
         footer: { text: `Abercrombie & Fitch Deal Hunter${d.kicId ? ` · #${d.kicId.replace(/^KIC_/, "")}` : ""}` },
         timestamp: now.toISOString(),
@@ -716,10 +749,16 @@ export async function sendAnfPromoAlert(text: string, count: number, huntName: s
     ...(discord.avatarUrl ? { avatar_url: discord.avatarUrl } : {}),
     allowed_mentions: { parse: [] },
     embeds: [{
-      author: { name: `A&F deal hunt · ${huntName}`.slice(0, 256) },
-      title: `🏷️ New A&F promo: ${text}`.slice(0, 256),
-      description: `Showing on ${count} item(s). Deal alerts already count it in the price you'd pay.`,
+      author: { name: `A&F Deal Hunt · ${huntName}`.slice(0, 256) },
+      title: text.slice(0, 256),
+      description: "🏷️ **NEW PROMO**",
       color: 0x9b59b6,
+      fields: [
+        { name: "On", value: `${count} item${count === 1 ? "" : "s"}`, inline: true },
+        { name: "Applied", value: "automatically in your bag", inline: true },
+        { name: "Note", value: "Deal alerts already count it in the price you'd pay.", inline: false },
+      ],
+      footer: { text: "Abercrombie & Fitch Deal Hunter" },
       timestamp: new Date().toISOString(),
     }],
   }, discord);
@@ -735,55 +774,67 @@ const ACCOUNT_COLOR: Record<AccountEvent["type"], number> = {
 };
 const BAG_URL = "https://www.abercrombie.com/shop/us/bag";
 
+function couponExpiryText(c: { expiresAt: number | null; expiresText: string }, now = Date.now()): string {
+  if (c.expiresAt === null) return c.expiresText.replace(/^Exp:\s*/i, "") || "—";
+  const when = new Date(c.expiresAt).toLocaleString("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  const ms = c.expiresAt - now;
+  if (ms <= 0) return `${when} ET (expired)`;
+  const left = ms < 86_400_000 ? `${Math.max(1, Math.round(ms / 3_600_000))}h left` : `${Math.floor(ms / 86_400_000)} day${ms < 2 * 86_400_000 ? "" : "s"} left`;
+  return `${when} ET (${left})`;
+}
+
 export function buildAnfAccountDiscordPayload(ev: AccountEvent, opts: { username?: string; avatarUrl?: string }, now = new Date()): Record<string, unknown> {
+  const fields: Array<{ name: string; value: string; inline: boolean }> = [];
   let title: string;
-  const lines: string[] = [];
+  let tag: string;
+  let sub = "";
   let url = BAG_URL;
   let thumb: string | undefined;
   if ("coupon" in ev) {
     const c = ev.coupon;
-    const what = c.description || c.title;
-    title =
-      ev.type === "NEW COUPON" ? `New coupon: ${what}` :
-      ev.type === "YOUR COUPON" ? `Your coupon: ${what}` :
-      ev.type === "COUPON EXPIRING" ? `Coupon expires ${ev.when}: ${what}` :
-      `Your bag unlocked: ${what}`;
-    if (c.title && c.title !== what) lines.push(`**${c.title}**${c.kind === "Reward" ? " · reward" : ""}`);
-    if (c.expiresText) lines.push(c.expiresText);
-    if (ev.type === "COUPON UNLOCKED") lines.push(`Bag total $${ev.subtotal.toFixed(2)} — apply it at checkout.`);
-    else lines.push(c.offer.minSpend !== undefined ? `Applies to a bag of $${c.offer.minSpend}+ — apply it in your bag at checkout.` : "Apply it in your bag at checkout.");
-    if (c.exclusionUrl) lines.push(`[Exclusions](${c.exclusionUrl})`);
+    title = c.description || c.title;
+    tag =
+      ev.type === "NEW COUPON" ? "NEW COUPON" :
+      ev.type === "YOUR COUPON" ? "YOUR COUPON" :
+      ev.type === "COUPON EXPIRING" ? `EXPIRES ${ev.when.toUpperCase()}` : "COUPON UNLOCKED";
+    fields.push(
+      { name: "Discount", value: c.offer.percentOff !== undefined ? `**${c.offer.percentOff}% off**` : c.offer.amountOff !== undefined ? `**$${c.offer.amountOff} off**` : c.badge || "—", inline: true },
+      { name: "Minimum", value: c.offer.minSpend !== undefined ? `$${c.offer.minSpend}` : "none", inline: true },
+      { name: "Expires", value: couponExpiryText(c, now.getTime()), inline: true },
+    );
+    if (ev.type === "COUPON UNLOCKED") fields.push({ name: "Your bag", value: `**$${ev.subtotal.toFixed(2)}** — apply it at checkout`, inline: false });
+    fields.push({ name: "Links", value: [`[Your bag](${BAG_URL})`, c.exclusionUrl ? `[Exclusions](${c.exclusionUrl})` : ""].filter(Boolean).join(" · "), inline: false });
+    if (c.title && c.title !== title) sub = ` · ${c.title}`;
   } else {
     const l = ev.line;
-    const appLink = anfAppLink({ collectionId: l.collectionId, kicId: l.kicId, pdpUrl: BAG_URL, imageUrl: "", name: l.name });
-    url = l.collectionId && l.kicId ? appLink : BAG_URL;
+    url = l.collectionId && l.kicId ? anfAppLink({ collectionId: l.collectionId, kicId: l.kicId, pdpUrl: BAG_URL, imageUrl: "", name: l.name }) : BAG_URL;
     thumb = l.kicId ? `https://img.abercrombie.com/is/image/anf/${l.kicId}_prod1.jpg?policy=product-large` : undefined;
-    const size = [l.size, l.color].filter(Boolean).join(" · ");
-    if (ev.type === "BAG PRICE DROP") {
-      title = `Price drop in your bag: ${l.name} — $${l.price!.toFixed(2)}`;
-      lines.push(`${size}`, `was $${ev.was.toFixed(2)}${l.originalPrice ? ` · ${Math.round((1 - l.price! / l.originalPrice) * 100)}% off $${l.originalPrice}` : ""}`);
-      const tip = couponAdvice(l.price!);
-      if (tip) lines.push(tip);
-    } else if (ev.type === "BAG SOLD OUT") {
-      title = `Sold out in your bag: ${l.name}`;
-      lines.push(size, "It can't be checked out until it's back. The restock monitor only watches items you've added as watches.");
-    } else {
-      title = `Back in stock in your bag: ${l.name}`;
-      lines.push(size, "Check out soon — being in your bag doesn't hold it.");
+    title = l.name;
+    tag = ev.type === "BAG PRICE DROP" ? "PRICE DROP IN YOUR BAG" : ev.type === "BAG SOLD OUT" ? "SOLD OUT IN YOUR BAG" : "BACK IN STOCK IN YOUR BAG";
+    if (l.price !== null) fields.push({ name: "Price", value: `**$${l.price.toFixed(2)}**`, inline: true });
+    if (ev.type === "BAG PRICE DROP") fields.push({ name: "Was", value: `~~$${ev.was.toFixed(2)}~~`, inline: true });
+    if (l.originalPrice && l.price !== null && l.price < l.originalPrice) fields.push({ name: "Off", value: `**${Math.round((1 - l.price / l.originalPrice) * 100)}%** of $${l.originalPrice}`, inline: true });
+    fields.push({ name: "Size", value: [l.size, l.color].filter(Boolean).join(" · ") || "—", inline: true });
+    if (l.finalSale) fields.push({ name: "Note", value: "Final sale (no returns)", inline: true });
+    if (ev.type === "BAG PRICE DROP" && l.price !== null) {
+      const tip = couponAdvice(l.price);
+      if (tip) fields.push({ name: "Coupon", value: tip.replace(/^🎟️\s*/, ""), inline: false });
     }
-    if (l.finalSale) lines.push("Final sale (no returns)");
-    lines.push(`[Open your bag](${BAG_URL})`);
+    if (ev.type === "BAG SOLD OUT") fields.push({ name: "What now", value: "It can't be checked out until it's back. Add it as a watch to get a restock alert.", inline: false });
+    if (ev.type === "BAG BACK IN STOCK") fields.push({ name: "What now", value: "Check out soon — being in your bag doesn't hold it.", inline: false });
+    fields.push({ name: "Links", value: `[Your bag](${BAG_URL})`, inline: false });
   }
   return {
     username: (opts.username || "Abercrombie & Fitch").slice(0, 80),
     ...(opts.avatarUrl ? { avatar_url: opts.avatarUrl } : {}),
     allowed_mentions: { parse: [] },
     embeds: [{
-      author: { name: "A&F · your account" },
-      title: `${ACCOUNT_ICON[ev.type]} ${title}`.slice(0, 256),
+      author: { name: "A&F · Your Account" },
+      title: title.slice(0, 256),
       url,
-      description: lines.filter(Boolean).join("\n").slice(0, 4096),
+      description: `${ACCOUNT_ICON[ev.type]} **${tag}**${sub}`,
       color: ACCOUNT_COLOR[ev.type],
+      fields,
       ...(thumb ? { thumbnail: { url: thumb } } : {}),
       footer: { text: "Abercrombie & Fitch Account Watch" },
       timestamp: now.toISOString(),

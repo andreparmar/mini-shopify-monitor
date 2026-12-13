@@ -988,20 +988,28 @@ test("deal hunter: only your sizes in stock count, and the push reads clearly", 
     kind: "PRICE DROP", name: "Essential Short", color: "navy", pdpUrl: "https://www.abercrombie.com/shop/us/p/x", collectionId: "700001", kicId: "KIC_123-1",
     imageUrl: "https://img/x.jpg", price: 11.02, original: 50, pct: 78, how: "clearance $12.97 + extra 15% off in bag", was: 14.97, lowest: true, sizes: ["L Regular ×4"],
   };
-  // Discord only, one message per deal.
-  const one = buildAnfDealDiscordPayload("Men's", item, { username: "A&F" }, false, new Date(0)) as any;
+  // Discord only, one message per deal — scannable fields (owner's ask 2026-12-13).
+  const one = buildAnfDealDiscordPayload("Men's", { ...item, coupon: '🎟️ Add $87.98 more to use your "$20 off $99+" coupon', sizes: ["XL Regular ×199", "L Regular ×392"] }, { username: "A&F" }, false, new Date(0)) as any;
   assert.equal(one.embeds.length, 1);
   const e = one.embeds[0];
-  assert.equal(e.title, "📉 Essential Short — $11.02");
-  assert.equal(e.description, "**PRICE DROP** · Navy\n78% off $50 · clearance $12.97 + extra 15% off in bag · was $14.97 · lowest yet\nIn stock: L Regular ×4\n[Open on the web](https://www.abercrombie.com/shop/us/p/x)");
+  assert.equal(e.author.name, "A&F Deal Hunt · Men's");
+  assert.equal(e.title, "Essential Short");
   assert.ok(e.url.startsWith("https://abercrombie.app.link?"), "title opens the A&F app");
+  assert.equal(e.description, "📉 **PRICE DROP** · Navy · 📉 lowest price yet");
+  const f = Object.fromEntries(e.fields.map((x: any) => [x.name, x.value]));
+  assert.deepEqual([f.Price, f.Was, f.Off], ["**$11.02**", "~~$14.97~~", "**78%**"]);
+  assert.equal(f["How you get it"], "Clearance $12.97 + extra 15% off in bag");
+  assert.equal(f["In stock"], "**L Regular** — 392 left\n**XL Regular** — 199 left", "sizes in order, one per line");
+  assert.equal(f.Coupon, 'Add $87.98 more to use your "$20 off $99+" coupon');
+  assert.match(f.Links, /^\[Open in the A&F app\]\(https:\/\/abercrombie\.app\.link\?.*\) · \[Web\]\(https:\/\/www\.abercrombie\.com\/shop\/us\/p\/x\)$/);
+  assert.deepEqual(e.fields.slice(0, 3).map((x: any) => x.inline), [true, true, true], "price / was / off side by side");
   assert.deepEqual(one.allowed_mentions, { parse: [] });
-  const err = (buildAnfDealDiscordPayload("Men's", { ...item, kind: "PRICE ERROR", price: 2.5, pct: 95 }, {}) as any).embeds[0];
-  assert.equal(err.title, "🚨 Essential Short — $2.50");
-  assert.match(err.description, /^\*\*POSSIBLE PRICE ERROR\*\*[\s\S]*check out right away/);
+  const err = (buildAnfDealDiscordPayload("Men's", { ...item, kind: "PRICE ERROR", price: 2.5, pct: 95, was: null }, {}) as any).embeds[0];
+  assert.match(err.description, /^🚨 \*\*POSSIBLE PRICE ERROR\*\*[\s\S]*check out now/);
+  assert.equal(err.fields[1].name, "Original");
   assert.equal(err.color, 0xe74c3c);
   const first = (buildAnfDealDiscordPayload("Men's", { ...item, kind: "DEAL" }, {}, true) as any).embeds[0];
-  assert.match(first.author.name, /already on sale when the hunt started/);
+  assert.match(first.description, /already on sale when the hunt started/);
 });
 
 import { parseBagDetails, parseCouponExpiry, parseCouponOffer, parseCoupons, type AnfCoupon } from "./account";
@@ -1074,12 +1082,17 @@ test("account watch: coupons are posted once, warned before expiry; bag markdown
   assert.deepEqual(bagEvents(bag2, st, [c]).map((e) => e.type), ["BAG PRICE DROP", "BAG SOLD OUT", "COUPON UNLOCKED"]);
   rememberBag(st, bag2, [c]);
   assert.deepEqual(bagEvents(bag2, st, [c]), [], "unlocked once, not every check");
-  const msg = buildAnfAccountDiscordPayload({ type: "BAG PRICE DROP", line: line("a", 18), was: 22.75 }, {}) as any;
-  assert.equal(msg.embeds[0].title, "📉 Price drop in your bag: Item a — $18.00");
-  assert.match(msg.embeds[0].description, /was \$22\.75 · 60% off \$45/);
-  const cmsg = buildAnfAccountDiscordPayload({ type: "YOUR COUPON", coupon: c }, {}) as any;
-  assert.equal(cmsg.embeds[0].title, "🎟️ Your coupon: $20 off $99+ Almost Everything*");
-  assert.match(cmsg.embeds[0].description, /Exp: 01\/06\/2027[\s\S]*\$99\+[\s\S]*\[Exclusions\]/);
+  const msg = (buildAnfAccountDiscordPayload({ type: "BAG PRICE DROP", line: line("a", 18), was: 22.75 }, {}) as any).embeds[0];
+  assert.equal(msg.title, "Item a");
+  assert.equal(msg.description, "📉 **PRICE DROP IN YOUR BAG**");
+  const mf = Object.fromEntries(msg.fields.map((x: any) => [x.name, x.value]));
+  assert.deepEqual([mf.Price, mf.Was, mf.Off, mf.Size], ["**$18.00**", "~~$22.75~~", "**60%** of $45", "L · Navy"]);
+  const cmsg = (buildAnfAccountDiscordPayload({ type: "YOUR COUPON", coupon: c }, {}, new Date(Date.UTC(2027, 0, 1))) as any).embeds[0];
+  assert.equal(cmsg.title, "$20 off $99+ Almost Everything*");
+  assert.equal(cmsg.description, "🎟️ **YOUR COUPON** · Just for you");
+  const cf = Object.fromEntries(cmsg.fields.map((x: any) => [x.name, x.value]));
+  assert.deepEqual([cf.Discount, cf.Minimum, cf.Expires], ["**$20 off**", "$99", "Jan 6, 11:59 PM ET (6 days left)"]);
+  assert.match(cf.Links, /\[Exclusions\]/);
 });
 
 test("bag details: prices, subtotal, free-shipping gap and applied promos from the bag query", () => {
