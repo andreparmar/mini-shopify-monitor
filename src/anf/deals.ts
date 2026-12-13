@@ -26,6 +26,9 @@ const ORIGIN = "https://www.abercrombie.com";
 const ROWS = 90; // the API's page size (bigger asks still return 90)
 const MAX_PAGES = 30; // per category/search — a runaway guard (men's is ~19)
 const MAX_CONFIRMS = 400; // deals confirmed against the stock API per scan (8 per request); the rest carry to the next scan
+// The first scan baselines everything it finds as "sent", so it must check (and post) every
+// deal, not just the first 400 — otherwise the rest would never be posted. Runaway guard only.
+const FIRST_SCAN_MAX_CONFIRMS = 3000;
 const SIZE_RECHECK_MS = 6 * 60 * 60_000; // a deal missing your size is looked at again after this
 const FORGET_AFTER_MS = 30 * 24 * 60 * 60_000; // drop products not seen for a month
 const DEFAULT_MIN_PCT = 60;
@@ -315,7 +318,7 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
     const atThreshold = (hs.initialized ? candidates : firstRunBest).length;
 
     // Confirm the top deals against the live stock API: exact price, and your size in stock.
-    const toConfirm = (hs.initialized ? candidates : firstRunBest).slice(0, MAX_CONFIRMS);
+    const toConfirm = hs.initialized ? candidates.slice(0, MAX_CONFIRMS) : firstRunBest.slice(0, FIRST_SCAN_MAX_CONFIRMS);
     const confirmed: Array<{ c: DealCandidate; skus: AnfSku[]; col: AnfCollection }> = [];
     for (let i = 0; i < toConfirm.length; i += BATCH_MAX) {
       const chunk = toConfirm.slice(i, i + BATCH_MAX);
@@ -396,7 +399,8 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
     if (!hs.initialized) {
       // First scan: everything already on sale is the baseline — from now on only NEW deals,
       // markdowns and price errors alert (no flood of what's been sitting in clearance).
-      for (const c of firstRunBest) hs.products[c.listing.productId].alerted ??= c.price;
+      // Only what was actually checked: anything past the guard stays a candidate for next scan.
+      for (const c of toConfirm) hs.products[c.listing.productId].alerted ??= c.price;
       hs.initialized = true;
     }
     saveState(STATE_NAME, state);
