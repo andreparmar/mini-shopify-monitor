@@ -72,12 +72,25 @@
     },
     "deals": [
       {
-        "name": "Men's Deals - new",
+        "name": "Men's Deals",
         "categories": [
-          "12202",
-          "12204",
-          "12835"
+          "12835",
+          "6570709",
+          "6570710",
+          "66909816",
+          "639167393",
+          "12221",
+          "12223"
         ],
+        "categoryNames": {
+          "12835": "Men's New Arrivals",
+          "6570709": "Men's Tops",
+          "6570710": "Men's Bottoms",
+          "66909816": "Workout Clothes for Men: Men's Activewear",
+          "639167393": "Men's Sweatshirts & Sweatpants",
+          "12221": "Men's Coats & Jackets",
+          "12223": "Men's Sleepwear"
+        },
         "sizes": [
           "L",
           "XL",
