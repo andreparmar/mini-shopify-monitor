@@ -384,8 +384,15 @@ function clampField(lines: string[], empty: string): string {
   return out || empty;
 }
 
+// Every Discord embed shows the product as the LARGE image under the message (owner's
+// choice, 2026-12-13: see the item without tapping). Never `thumbnail`. Use this for any
+// new embed that has a product picture.
+export function productImage(url: string | undefined | null): { image: { url: string } } | Record<string, never> {
+  return url ? { image: { url } } : {};
+}
+
 // Embed layout from the owner's template (2026-11-28): author, product title linking to the
-// product, thumbnail, Online Stock / Instore Stock / Sizes in Stock, footer + timestamp.
+// product, large image, Online Stock / Instore Stock / Sizes in Stock, footer + timestamp.
 export function buildAnfDiscordPayload(
   colorway: AnfColorway,
   skus: AnfSku[],
@@ -435,7 +442,7 @@ export function buildAnfDiscordPayload(
         url: anfAppLink(colorway),
         description: `${titlePrefix}${[kind, titleCase(colorway.color), priceShort(skus[0])].filter(Boolean).join(" · ")}${opts.note ? `\n${opts.note}` : ""}`.slice(0, 4096),
         color: KIND_COLOR[kind],
-        ...(colorway.imageUrl ? { thumbnail: { url: colorway.imageUrl } } : {}),
+        ...productImage(colorway.imageUrl),
         fields,
         footer: { text: `Abercrombie & Fitch Monitor${itemNo ? ` · #${itemNo}` : ""}` },
         timestamp: now.toISOString(),
@@ -717,7 +724,7 @@ export function buildAnfDealDiscordPayload(
         description: [tags.join(" · "), ...(d.kind === "PRICE ERROR" ? ["⚠️ Price errors get fixed or cancelled fast — check out now if you want it."] : [])].join("\n").slice(0, 4096),
         color: DEAL_COLOR[d.kind],
         fields,
-        ...(d.imageUrl ? { thumbnail: { url: d.imageUrl } } : {}),
+        ...productImage(d.imageUrl),
         footer: { text: `Abercrombie & Fitch Deal Hunter${d.kicId ? ` · #${d.kicId.replace(/^KIC_/, "")}` : ""}` },
         timestamp: now.toISOString(),
       },
@@ -848,7 +855,7 @@ export function buildAnfAccountDiscordPayload(ev: AccountEvent, opts: { username
       description: `${ACCOUNT_ICON[ev.type]} **${tag}**${sub}`,
       color: ACCOUNT_COLOR[ev.type],
       fields,
-      ...(thumb ? { thumbnail: { url: thumb } } : {}),
+      ...productImage(thumb),
       footer: { text: "Abercrombie & Fitch Account Watch" },
       timestamp: now.toISOString(),
     }],

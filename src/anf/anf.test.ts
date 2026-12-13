@@ -258,7 +258,7 @@ test("store location comes from ANF_STORE_LOCATION (never config.json)", () => {
   assert.equal(readStoreLocation({ ANF_STORE_LOCATION: "10001" }), null); // must be lat,lng
 });
 
-test("Discord embed follows the owner's template: author, linked title, thumbnail, 3 stock fields, footer", () => {
+test("Discord embed follows the owner's template: author, linked title, large image, 3 stock fields, footer", () => {
   const col = parsePdp(fixture("anf-pdp-nyc-taxi.html"));
   const colorway = col.colorways.find((c) => c.productId === HOME_ALONE)!;
   const all = col.skus.filter((s) => s.productId === HOME_ALONE).map((s) =>
@@ -277,7 +277,8 @@ test("Discord embed follows the owner's template: author, linked title, thumbnai
   assert.equal(e.title, "Men's Home Alone Crew Sweatshirt");
   assert.equal(e.url, anfAppLink(colorway)); // opens the app on phones; Branch sends desktop to the web page
   assert.deepEqual(p.allowed_mentions, { parse: [] });
-  assert.equal(e.thumbnail.url, colorway.imageUrl);
+  assert.equal(e.image.url, colorway.imageUrl);
+  assert.equal(e.thumbnail, undefined, "large image, not a thumbnail");
   assert.equal(e.description, "RESTOCK · Black · $85");
   assert.deepEqual(e.fields.map((f: any) => f.name), ["Online Stock", "Instore Stock", "Sizes in Stock"]);
   assert.equal(e.fields[0].value, `[L, Regular](${colorway.pdpUrl}) - 280 units\nSold out: XL Regular`);
@@ -902,7 +903,7 @@ test("a product group A&F no longer has (collectionApiSuccess=false) is its own 
 });
 
 import { bagPercent, bestPrice, buildCategoryQuery, findDeals, huntCovers, money, parseDealListing, parseDealPage, percentOff, sizesInStock, isBottom, huntSizesFor, everyoneReason, type DealListing } from "./deals";
-import { buildAnfDealDiscordPayload, type AnfDealItem } from "../notifier";
+import { buildAnfDealDiscordPayload, productImage, type AnfDealItem } from "../notifier";
 
 test("deal hunter: reads A&F's catalog prices, incl. clearance + extra % off in bag and app prices", () => {
   assert.equal(money("Was $35, now $17.50"), 35);
@@ -1086,6 +1087,7 @@ test("account watch: coupons are posted once, warned before expiry; bag markdown
   const msg = (buildAnfAccountDiscordPayload({ type: "BAG PRICE DROP", line: line("a", 18), was: 22.75 }, {}) as any).embeds[0];
   assert.equal(msg.title, "Item a");
   assert.equal(msg.description, "📉 **PRICE DROP IN YOUR BAG**");
+  assert.ok(msg.thumbnail === undefined && (msg.image === undefined || /^https:/.test(msg.image.url)), "bag items use the large image");
   const mf = Object.fromEntries(msg.fields.map((x: any) => [x.name, x.value]));
   assert.deepEqual([mf.Price, mf.Was, mf.Off, mf.Size], ["**$18.00**", "~~$22.75~~", "**60%** of $45", "L · Navy"]);
   const cmsg = (buildAnfAccountDiscordPayload({ type: "YOUR COUPON", coupon: c }, {}, new Date(Date.UTC(2027, 0, 1))) as any).embeds[0];
@@ -1161,4 +1163,12 @@ test("@everyone deal: content pings, allowed_mentions lets it through; normal de
   const quiet: any = buildAnfDealDiscordPayload("h", base, {});
   assert.equal(quiet.content, undefined);
   assert.deepEqual(quiet.allowed_mentions, { parse: [] });
+});
+
+test("every product embed uses the large image, never a thumbnail", () => {
+  const deal: any = { kind: "DEAL", name: "Tee", color: "", pdpUrl: "https://www.abercrombie.com/shop/us/p/x", collectionId: "1", kicId: "KIC_1-2-3-4", imageUrl: "https://img.abercrombie.com/is/image/anf/KIC_1-2-3-4_prod1.jpg?policy=product-large", price: 9, original: 50, pct: 82, how: "clearance", was: null, lowest: false, sizes: [] };
+  const e: any = (buildAnfDealDiscordPayload("h", deal, {}) as any).embeds[0];
+  assert.equal(e.image.url, deal.imageUrl);
+  assert.equal(e.thumbnail, undefined);
+  assert.deepEqual(productImage(""), {}, "no picture = no image block");
 });
