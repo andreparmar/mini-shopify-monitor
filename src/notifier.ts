@@ -685,6 +685,16 @@ const sizeLine = (l: string) => {
 //   🆕 NEW DEAL · Evening Gray               (description)
 //   Price $38.24 | Was $100 | Off 62%        (inline fields)
 //   How you get it · In stock · Coupon · Links
+// "⚡ Only 2 left in your size" when every size of yours is nearly gone: those sell out in
+// minutes (seen 2026-12-14: ×1–×5 markdowns were gone before the ping was opened).
+const LOW_STOCK_UNITS = 3;
+export function lowStockLine(sizes: string[]): string | null {
+  const units = sizes.map((s) => Number(/×(\d+)\s*$/.exec(s)?.[1] ?? NaN)).filter(Number.isFinite);
+  if (!units.length || units.length !== sizes.length) return null;
+  const most = Math.max(...units);
+  return most <= LOW_STOCK_UNITS ? `⚡ **Only ${most} left** in your size — these go in minutes` : null;
+}
+
 export function buildAnfDealDiscordPayload(
   huntName: string,
   d: AnfDealItem,
@@ -721,7 +731,11 @@ export function buildAnfDealDiscordPayload(
         author: { name: `A&F Deal Hunt · ${huntName}`.slice(0, 256) },
         title: d.name.slice(0, 256),
         url: appLink,
-        description: [tags.join(" · "), ...(d.kind === "PRICE ERROR" ? ["⚠️ Price errors get fixed or cancelled fast — check out now if you want it."] : [])].join("\n").slice(0, 4096),
+        description: [
+          tags.join(" · "),
+          ...(d.kind === "PRICE ERROR" ? ["⚠️ Price errors get fixed or cancelled fast — check out now if you want it."] : []),
+          ...(lowStockLine(d.sizes) ? [lowStockLine(d.sizes)!] : []),
+        ].join("\n").slice(0, 4096),
         color: DEAL_COLOR[d.kind],
         fields,
         ...productImage(d.imageUrl),

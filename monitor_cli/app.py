@@ -70,8 +70,8 @@ def dashboard():
              empty="no deal hunts")
     ui.blank()
     alerts = anf.get("accountAlerts")
-    fl = anf.get("dealFastLaneMinutes", [3, 6])
-    dr = anf.get("dealIntervalRangeMinutes", [20, 30])
+    fl = anf.get("dealFastLaneMinutes", [2, 4])
+    dr = anf.get("dealIntervalRangeMinutes", [10, 15])
     ui.kv([
         ["Account", mask_email(env["ANF_EMAIL"]) if env.get("ANF_EMAIL") else ui.on_off(False, off="not set")],
         ["Sign-in on server", session_saved_at() or ui.on_off(False, off="never sent")],

@@ -148,7 +148,7 @@ def show_hunt(h):
 
 def speed_settings(config):
     anf = anf_config(config)
-    r = anf.get("dealIntervalRangeMinutes", [20, 30])
+    r = anf.get("dealIntervalRangeMinutes", [10, 15])
     ui.hint("Full scan = every product in every section (~4–10 min of gentle requests).")
     lo = ui.ask("Full scan — shortest wait between scans (minutes, ≥ 10):", default=str(r[0]), validate=lambda v: (v.isdigit() and int(v) >= 10) or "at least 10")
     hi = ui.ask("Full scan — longest wait (minutes):", default=str(r[1]), validate=lambda v: (v.isdigit() and int(v) <= 240) or "at most 240")
@@ -158,20 +158,20 @@ def speed_settings(config):
         ui.err("Longest must be more than shortest — unchanged.")
         return
     anf["dealIntervalRangeMinutes"] = [int(lo), int(hi)]
-    fl = anf.get("dealFastLaneMinutes", [3, 6])
-    ui.hint("Fast lane = each section's 90 cheapest items between full scans: price errors + deep markdowns in minutes.")
+    fl = anf.get("dealFastLaneMinutes", [2, 4])
+    ui.hint("Fast lane = each section's 90 cheapest + 90 newest items between full scans: price errors, deep markdowns and items just moved to clearance, in minutes.")
     on = ui.confirm("Fast lane on?", default=fl is not False)
     if on is None:
         return
     if not on:
         anf["dealFastLaneMinutes"] = False
     else:
-        fr = fl or [3, 6]
+        fr = fl or [2, 4]
         flo = ui.ask("Fast lane — shortest wait (minutes, ≥ 2):", default=str(fr[0]), validate=lambda v: (v.isdigit() and int(v) >= 2) or "at least 2")
         fhi = ui.ask("Fast lane — longest wait (minutes):", default=str(fr[1]), validate=lambda v: (v.isdigit() and int(v) <= 60) or "at most 60")
         if flo is None or fhi is None or int(fhi) <= int(flo):
             ui.err("Longest must be more than shortest — fast lane unchanged.")
-        elif [int(flo), int(fhi)] == [3, 6]:
+        elif [int(flo), int(fhi)] == [2, 4]:
             anf.pop("dealFastLaneMinutes", None)
         else:
             anf["dealFastLaneMinutes"] = [int(flo), int(fhi)]
@@ -207,8 +207,8 @@ def deals_screen():
         config = load_config()
         anf = anf_config(config)
         hunts = anf.get("deals", [])
-        r = anf.get("dealIntervalRangeMinutes", [20, 30])
-        fl = anf.get("dealFastLaneMinutes", [3, 6])
+        r = anf.get("dealIntervalRangeMinutes", [10, 15])
+        fl = anf.get("dealFastLaneMinutes", [2, 4])
         ui.title("Deal hunter", f"Full scan every {r[0]}–{r[1]} min · fast lane {'off' if fl is False else f'every {fl[0]}–{fl[1]} min'} · Discord only")
         ui.table(["#", "Hunt", "Sections", "Alert when", "Sizes", "Discord"],
                  [[str(n + 1), h["name"], " + ".join(section_names(h)), hunt_rule(h), hunt_sizes(h), ", ".join(h.get("discord", []))] for n, h in enumerate(hunts)],

@@ -32,8 +32,12 @@ const FIRST_SCAN_MAX_CONFIRMS = 3000;
 const SIZE_RECHECK_MS = 6 * 60 * 60_000; // a deal missing your size is looked at again after this
 const FORGET_AFTER_MS = 30 * 24 * 60 * 60_000; // drop products not seen for a month
 const DEFAULT_MIN_PCT = 60;
-const DEFAULT_RANGE_MIN: [number, number] = [20, 30];
-const DEFAULT_FAST_MIN: [number, number] = [3, 6];
+// Tuned 2026-12-14: low-unit markdowns (×1–×5) sold out within minutes of the ping, so
+// steady-state scans (listing pages + a few confirms) run more often, and the fast lane
+// also reads each section's NEWEST page (where items just moved to clearance land first).
+const DEFAULT_RANGE_MIN: [number, number] = [10, 15];
+const DEFAULT_FAST_MIN: [number, number] = [2, 4];
+export type DealSort = "pricelow2high" | "newest";
 const STATE_NAME = "anf-deals";
 const SEND_GAP_MS = 2100; // between Discord messages (a webhook allows ~5 per 2 s, ~30/min per channel)
 
@@ -89,12 +93,12 @@ const PRODUCT_FIELDS =
   "id name departmentName collection kic productPageUrl price { description originalPrice discountPrice discountText priceFlag variant } memberPrice { description discountText variant } promoMessaging { type message }";
 
 // Sorted cheapest-first: if a scan is ever cut short, the best prices were already read.
-export function buildCategoryQuery(categoryId: string, start: number): string {
-  return `query CategoryDeals { category(categoryId: ${JSON.stringify(categoryId)}, facet: [], filter: "", grouped: false, includeDisplayAfterSoldOut: false, kicIds: "", requestSocialProofData: false, rows: "${ROWS}", seqSlot: "1", sort: "pricelow2high", start: "${start}") { categoryId name productTotalCount pagination { totalPages } products { ${PRODUCT_FIELDS} } } }`;
+export function buildCategoryQuery(categoryId: string, start: number, sort: DealSort = "pricelow2high"): string {
+  return `query CategoryDeals { category(categoryId: ${JSON.stringify(categoryId)}, facet: [], filter: "", grouped: false, includeDisplayAfterSoldOut: false, kicIds: "", requestSocialProofData: false, rows: "${ROWS}", seqSlot: "1", sort: "${sort}", start: "${start}") { categoryId name productTotalCount pagination { totalPages } products { ${PRODUCT_FIELDS} } } }`;
 }
 
-export function buildDealSearchQuery(term: string, start: number): string {
-  return `query SearchDeals { searchResults(countryFulfillmentStore: "", departmentId: "", facet: [], filter: "", initialSearchTerm: "", productId: "", rows: "${ROWS}", searchTerm: ${JSON.stringify(term)}, sort: "pricelow2high", start: "${start}") { productTotalCount pagination { totalPages } products { ${PRODUCT_FIELDS} } } }`;
+export function buildDealSearchQuery(term: string, start: number, sort: DealSort = "pricelow2high"): string {
+  return `query SearchDeals { searchResults(countryFulfillmentStore: "", departmentId: "", facet: [], filter: "", initialSearchTerm: "", productId: "", rows: "${ROWS}", searchTerm: ${JSON.stringify(term)}, sort: "${sort}", start: "${start}") { productTotalCount pagination { totalPages } products { ${PRODUCT_FIELDS} } } }`;
 }
 
 export function parseDealListing(p: any): DealListing | null {
@@ -262,19 +266,19 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
   state.promos ??= {};
   const range = config.dealIntervalRangeMinutes ?? DEFAULT_RANGE_MIN;
   const pacer = new Pacer(range[0] * 60, range[1] * 60);
-  const fastDesc = config.dealFastLaneMinutes === false ? "" : `, cheapest items every ${(config.dealFastLaneMinutes || DEFAULT_FAST_MIN).join("–")} min`;
+  const fastDesc = config.dealFastLaneMinutes === false ? "" : `, cheapest + newest items every ${(config.dealFastLaneMinutes || DEFAULT_FAST_MIN).join("–")} min`;
   console.log(`[anf][deals] Starting — ${hunts.length} hunt(s), a full scan every ${range[0]}–${range[1]} min${fastDesc}: ${hunts.map(describeHunt).join(" · ")}`);
 
   const discordOpts = (hunt: AnfDealHunt) => ({ labels: hunt.discord ?? [], username: config.discordUsername, avatarUrl: config.discordAvatarUrl });
 
-  const fetchAll = async (src: { kind: "category" | "search"; id: string }, first: boolean, maxPages = MAX_PAGES): Promise<DealListing[]> => {
+  const fetchAll = async (src: { kind: "category" | "search"; id: string }, first: boolean, maxPages = MAX_PAGES, sort: DealSort = "pricelow2high"): Promise<DealListing[]> => {
     const referer = src.kind === "category" ? `${ORIGIN}/shop/us` : `${ORIGIN}/shop/us/search?searchTerm=${encodeURIComponent(src.id)}`;
     const root = src.kind === "category" ? "category" : "searchResults";
     const all: DealListing[] = [];
     let total = 1;
     for (let page = 0; page < Math.min(total, maxPages); page++) {
-      if (!first || page > 0) await sleep(jitter(6000, 0.33)); // 4–8 s between pages
-      const query = src.kind === "category" ? buildCategoryQuery(src.id, page * ROWS) : buildDealSearchQuery(src.id, page * ROWS);
+      if (!first || page > 0) await sleep(jitter(4500, 0.33)); // 3–6 s between pages
+      const query = src.kind === "category" ? buildCategoryQuery(src.id, page * ROWS, sort) : buildDealSearchQuery(src.id, page * ROWS, sort);
       const opName = src.kind === "category" ? "CategoryDeals" : "SearchDeals";
       const res = parseDealPage(await client.postJson(CATALOG_BFF, { operationName: opName, variables: {}, query }, referer, opName), root);
       total = res.totalPages;
@@ -305,6 +309,8 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
     for (const src of sources) {
       for (const l of await fetchAll(src, first, fast ? 1 : MAX_PAGES)) if (!byId.has(l.productId)) byId.set(l.productId, l);
       first = false;
+      // Fast lane: also the section's newest page — items that just moved into clearance.
+      if (fast) for (const l of await fetchAll(src, false, 1, "newest")) if (!byId.has(l.productId)) byId.set(l.productId, l);
     }
     const listings = [...byId.values()].filter((l) => huntCovers(hunt, l));
     const hs = (state.hunts[hunt.name] ??= { products: {}, initialized: false, sources: sourcesKey });

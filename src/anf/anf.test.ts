@@ -903,7 +903,7 @@ test("a product group A&F no longer has (collectionApiSuccess=false) is its own 
 });
 
 import { bagPercent, bestPrice, buildCategoryQuery, findDeals, huntCovers, money, parseDealListing, parseDealPage, percentOff, sizesInStock, isBottom, huntSizesFor, everyoneReason, huntSourcesKey, type DealListing } from "./deals";
-import { buildAnfDealDiscordPayload, productImage, type AnfDealItem } from "../notifier";
+import { buildAnfDealDiscordPayload, lowStockLine, productImage, type AnfDealItem } from "../notifier";
 
 test("deal hunter: reads A&F's catalog prices, incl. clearance + extra % off in bag and app prices", () => {
   assert.equal(money("Was $35, now $17.50"), 35);
@@ -1179,4 +1179,16 @@ test("a hunt's sources key changes when a section is added, not when it's reorde
   assert.equal(huntSourcesKey({ name: "h", categories: ["6570709", "12835"] }), a);
   assert.notEqual(huntSourcesKey({ name: "h", categories: ["6570709", "12835", "12204"] }), a);
   assert.equal(huntSourcesKey({ name: "h", categories: ["12835", "6570709"], sizes: ["M"] }), a, "sizes don't reset the hunt");
+});
+
+test("low-stock warning when every size of yours is nearly gone", () => {
+  assert.equal(lowStockLine(["XL Regular ×1"]), "⚡ **Only 1 left** in your size — these go in minutes");
+  assert.equal(lowStockLine(["L Regular ×2", "XL Regular ×3"]), "⚡ **Only 3 left** in your size — these go in minutes");
+  assert.equal(lowStockLine(["L Regular ×2", "XL Regular ×40"]), null, "plenty in one size");
+  assert.equal(lowStockLine([]), null);
+});
+
+test("deal queries can sort newest (fast lane) or cheapest (full scan)", () => {
+  assert.match(buildCategoryQuery("12204", 0), /sort: "pricelow2high"/);
+  assert.match(buildCategoryQuery("12204", 0, "newest"), /sort: "newest"/);
 });

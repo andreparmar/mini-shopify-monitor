@@ -74,24 +74,9 @@
       {
         "name": "Men's Deals",
         "categories": [
-          "12204",
-          "12835",
-          "6570709",
-          "6570710",
-          "66909816",
-          "639167393",
-          "12221",
-          "12223"
+          "12202",
+          "12204"
         ],
-        "categoryNames": {
-          "12835": "Men's New Arrivals",
-          "6570709": "Men's Tops",
-          "6570710": "Men's Bottoms",
-          "66909816": "Workout Clothes for Men: Men's Activewear",
-          "639167393": "Men's Sweatshirts & Sweatpants",
-          "12221": "Men's Coats & Jackets",
-          "12223": "Men's Sleepwear"
-        },
         "sizes": [
           "L",
           "XL"
@@ -141,20 +126,8 @@
         "name": "Woman's Deals",
         "categories": [
           "12203",
-          "12205",
-          "12252",
-          "6570723",
-          "161767",
-          "13057",
-          "6570724"
+          "12205"
         ],
-        "categoryNames": {
-          "12252": "Women's Coats & Jackets",
-          "6570723": "Women's Tops",
-          "161767": "Women's Matching Sets",
-          "13057": "Women's Sleepwear & Intimates",
-          "6570724": "Women's Jeans & Bottoms"
-        },
         "sizes": [
           "S",
           "M"
@@ -171,10 +144,6 @@
           "drop": 40
         }
       }
-    ],
-    "dealIntervalRangeMinutes": [
-      20,
-      30
     ],
     "accountAlerts": {
       "discord": [
