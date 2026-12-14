@@ -17,7 +17,10 @@ import { Health, Pacer, jitter, sleep } from "./monitor";
 import { record as journal } from "./journal";
 import { couponAdvice } from "./coupons";
 import { loadState, saveState } from "../state";
-import { sendAnfDealAlert, sendAnfPromoAlert, type AnfDealItem } from "../notifier";
+import { sendAnfDealAlert, sendAnfDealStoreAlert, sendAnfPromoAlert, type AnfDealItem } from "../notifier";
+import { readStoreLocation } from "./monitor";
+import { searchStoreStock } from "./stores";
+import { backEvent, backExpired, enrollBack, pickDue, type BackInfo, type BackWatch } from "./dealwatch";
 import type { AnfCollection, AnfConfig, AnfDealHunt, AnfSku } from "./types";
 
 const CATALOG_BFF =
@@ -39,6 +42,10 @@ const DEFAULT_RANGE_MIN: [number, number] = [10, 15];
 const DEFAULT_FAST_MIN: [number, number] = [2, 4];
 export type DealSort = "pricelow2high" | "newest";
 const STATE_NAME = "anf-deals";
+// "Back in your size" rechecks: stock-API requests (8 items each) per hunt per round. Caps
+// the extra load on A&F; the most overdue watches (sold-out deals you were sent) go first.
+const BACK_REQUESTS_PER_ROUND = 6;
+const STORE_RECHECK_MS = 12 * 60 * 60_000; // one in-store look per item per 12 h
 const SEND_GAP_MS = 2100; // between Discord messages (a webhook allows ~5 per 2 s, ~30/min per channel)
 
 // ── Listing data ─────────────────────────────────────────────────────────────
@@ -155,6 +162,7 @@ export interface DealMemory {
   seen: number; // last scan it was in
   alerted?: number; // price you were last told about
   sizeMiss?: { price: number; at: number }; // your size wasn't in stock at this price
+  back?: BackWatch; // "back in your size" watch (dealwatch.ts)
 }
 
 export interface DealCandidate {
@@ -167,7 +175,7 @@ export interface DealCandidate {
   lowest: boolean; // lowest price this hunt has ever seen for it
 }
 
-const KIND_RANK: Record<AnfDealItem["kind"], number> = { "PRICE ERROR": 0, "TARGET HIT": 1, "PRICE DROP": 2, "NEW DEAL": 3, DEAL: 4 };
+const KIND_RANK: Record<AnfDealItem["kind"], number> = { "PRICE ERROR": 0, "TARGET HIT": 1, "PRICE DROP": 2, "BACK IN SIZE": 3, "NEW DEAL": 3, DEAL: 4 };
 
 // Pure: the deals worth confirming this scan. `memory` is this hunt's product memory.
 export function findDeals(hunt: AnfDealHunt, listings: DealListing[], memory: Record<string, DealMemory>, now = Date.now()): DealCandidate[] {
@@ -225,15 +233,32 @@ export function huntSizesFor(hunt: AnfDealHunt, name: string): string[] {
   return (hunt.bottomSizes?.length && isBottom(name) ? hunt.bottomSizes : hunt.sizes ?? []).map((s) => s.toUpperCase());
 }
 
-// Your sizes of one product that are in stock (any size when the hunt names none).
-export function sizesInStock(hunt: AnfDealHunt, productId: string, col: AnfCollection, name = ""): AnfSku[] {
-  const own = col.skus.filter((s) => s.productId === productId && s.available);
+// Your sizes of one product, in stock or not (any size when the hunt names none).
+export function yourSkus(hunt: AnfDealHunt, productId: string, col: AnfCollection, name = ""): AnfSku[] {
+  const own = col.skus.filter((s) => s.productId === productId);
   const sizes = huntSizesFor(hunt, name);
   const lengths = hunt.lengths ?? [];
-  const hasLengths = col.skus.some((s) => s.productId === productId && s.length);
+  const hasLengths = own.some((s) => s.length);
   return own.filter(
     (s) => (sizes.length === 0 || sizes.includes(s.size.toUpperCase())) && (!hasLengths || lengths.length === 0 || (s.length !== null && lengths.includes(s.length)))
   );
+}
+
+// Your sizes of one product that are in stock.
+export function sizesInStock(hunt: AnfDealHunt, productId: string, col: AnfCollection, name = ""): AnfSku[] {
+  return yourSkus(hunt, productId, col, name).filter((s) => s.available);
+}
+
+// The stock API's own price for these sizes (+ the in-bag promo), or `fallback`.
+export function livePriceOf(skus: AnfSku[], bagPct: number, fallback: number): number {
+  const live = Math.min(...skus.map((s) => money(s.price) ?? Infinity));
+  return Number.isFinite(live) ? (bagPct ? round2(live * (1 - bagPct / 100)) : live) : fallback;
+}
+
+export const sizeText = (s: AnfSku) => (s.length ? `${s.size} ${s.length}` : s.size);
+
+export function backInfoOf(l: DealListing, how: string): BackInfo {
+  return { name: l.name, collectionId: l.collectionId, pdpUrl: l.pdpUrl, kicId: l.kicId, original: l.original, bagPct: l.bagPct, how };
 }
 
 // ── Runner ───────────────────────────────────────────────────────────────────
@@ -241,6 +266,8 @@ export function sizesInStock(hunt: AnfDealHunt, productId: string, col: AnfColle
 interface HuntState {
   products: Record<string, DealMemory>;
   initialized: boolean;
+  lastFullAt?: number; // start of the last full scan (a product missing from it was sold out)
+  backReady?: boolean; // deals sent before "back in your size" existed are enrolled
   sources?: string; // the sections/search this baseline was built from (see huntSourcesKey)
 }
 
@@ -362,17 +389,37 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
         const mem = (hs.products[c.listing.productId] ??= { price: c.price, low: c.price, seen: now });
         if (skus.length === 0) {
           mem.sizeMiss = { price: c.price, at: now };
+          // Watched for your size coming back (a sent deal keeps its longer window).
+          mem.back = enrollBack(mem.back, { price: c.price, posted: false, had: false, info: backInfoOf(c.listing, c.how) }, now);
           continue;
         }
         // The stock API's own price for these sizes (+ the in-bag promo): never announce a price A&F won't charge.
-        const live = Math.min(...skus.map((s) => money(s.price) ?? Infinity));
-        const livePrice = Number.isFinite(live) ? (c.listing.bagPct ? round2(live * (1 - c.listing.bagPct / 100)) : live) : c.price;
+        const livePrice = livePriceOf(skus, c.listing.bagPct, c.price);
         if (livePrice > c.price * 1.03 && !(c.listing.member !== null && c.listing.member <= c.price)) {
           console.log(`[anf][deals] ${c.listing.name}: list said ${fmt(c.price)}, stock API says ${fmt(livePrice)} — skipped`);
           continue;
         }
         confirmed.push({ c, skus, col });
       }
+    }
+
+    // "Back in your size" bookkeeping (full scans: the whole section was read).
+    if (!fast) {
+      for (const l of listings) {
+        const mem = hs.products[l.productId];
+        const best = bestPrice(l);
+        if (!mem || !best) continue;
+        // Deals sent before this existed: watch them too (first check only records the state).
+        if (!hs.backReady && !mem.back && mem.alerted !== undefined && best.price <= mem.alerted * 1.03) {
+          mem.back = enrollBack(undefined, { price: best.price, posted: !mem.sizeMiss, had: null, info: backInfoOf(l, best.how) }, now);
+        }
+        if (!mem.back) continue;
+        mem.back.info = backInfoOf(l, best.how);
+        // Missing from the last full scan (sold out in every size) and listed again: look now.
+        if (hs.lastFullAt && mem.seen < hs.lastFullAt && mem.back.had === false) mem.back.checked = 0;
+      }
+      hs.backReady = hs.initialized || hs.backReady;
+      hs.lastFullAt = t0;
     }
 
     // Remember every listing's price (after the candidates were judged against the old ones).
@@ -416,7 +463,10 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
       if (sent > 0) await sleep(SEND_GAP_MS);
       try {
         await sendAnfDealAlert(hunt.name, it, !hs.initialized, discordOpts(hunt));
-        hs.products[it.productId].alerted = it.price;
+        const m = hs.products[it.productId];
+        m.alerted = it.price;
+        const src = confirmed.find((x) => x.c.listing.productId === it.productId)!.c;
+        m.back = enrollBack(m.back, { price: it.price, posted: true, had: true, info: backInfoOf(src.listing, src.how) }, Date.now());
         journal({ t: Date.now(), k: "alert", kind: it.kind, name: it.name, sizes: [`${fmt(it.price)} (${it.pct}% off)`, ...it.sizes] });
         sent++;
       } catch (err) {
@@ -437,12 +487,149 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
     );
   };
 
+  // "Back in your size": recheck the most overdue watched deals (a few stock-API requests
+  // per round). Your size returning → BACK IN SIZE post. A deal you were sent selling out
+  // online → one look at your stores (when the hunt has some).
+  const storeLocation = readStoreLocation();
+  const recheckBack = async (hunt: AnfDealHunt): Promise<void> => {
+    const hs = state.hunts[hunt.name];
+    if (!hs?.initialized) return;
+    let now = Date.now();
+    const watched: Array<{ id: string; mem: DealMemory; back: BackWatch }> = [];
+    for (const [id, mem] of Object.entries(hs.products)) {
+      if (!mem.back) continue;
+      if (backExpired(mem.back, mem.price, now)) delete mem.back;
+      else watched.push({ id, mem, back: mem.back });
+    }
+    const due = pickDue(watched, now, BACK_REQUESTS_PER_ROUND * BATCH_MAX);
+    let backs = 0;
+    let soldOut = 0;
+    for (let i = 0; i < due.length; i += BATCH_MAX) {
+      const chunk = due.slice(i, i + BATCH_MAX);
+      await sleep(jitter(4000, 0.33));
+      const res = await fetchCollectionsBatch(
+        client,
+        chunk.map((w) => ({ key: w.id, collectionId: w.back.info.collectionId, productId: w.id, hidden: () => undefined })),
+        chunk[0].back.info.pdpUrl
+      );
+      now = Date.now();
+      for (const w of chunk) {
+        const b = w.back;
+        b.checked = now;
+        const col = res.get(w.id)?.col;
+        if (!col) continue; // unreadable now — next time
+        const skus = sizesInStock(hunt, w.id, col, b.info.name);
+        // The lowest live price for your sizes: list (+ in-bag promo) or the app/member price.
+        const member = Math.min(...skus.map((s) => money(s.memberPrice) ?? Infinity));
+        const price = skus.length ? Math.min(livePriceOf(skus, b.info.bagPct, b.price), member) : b.price;
+        if (skus.length && price > b.price * 1.03) {
+          delete w.mem.back; // back in stock, but no longer at the deal price
+          continue;
+        }
+        const ev = backEvent(b, skus.length > 0, now);
+        b.had = skus.length > 0;
+        if (ev === "back") {
+          const cw = col.colorways.find((x) => x.productId === w.id);
+          const pct = percentOff(price, b.info.original);
+          const item: AnfDealItem = {
+            kind: "BACK IN SIZE",
+            name: cw?.name || b.info.name,
+            color: cw?.color ?? "",
+            pdpUrl: b.info.pdpUrl,
+            collectionId: b.info.collectionId,
+            kicId: cw?.kicId || b.info.kicId,
+            imageUrl: cw?.imageUrl || (b.info.kicId ? `https://img.abercrombie.com/is/image/anf/${b.info.kicId}_prod1.jpg?policy=product-large` : ""),
+            price,
+            original: b.info.original,
+            pct,
+            how: b.info.how,
+            was: null,
+            lowest: false,
+            sizes: skus.map((s) => `${sizeText(s)} ×${s.inventory}`),
+            coupon: couponAdvice(price),
+            everyone: everyoneReason(hunt, { kind: "BACK IN SIZE", pct, price, was: null }, true),
+            sentBefore: b.posted,
+          };
+          try {
+            if (backs + soldOut > 0) await sleep(SEND_GAP_MS);
+            await sendAnfDealAlert(hunt.name, item, false, discordOpts(hunt));
+            b.lastAlert = now;
+            b.posted = true;
+            b.until = Math.max(b.until, now + 7 * 24 * 60 * 60_000);
+            w.mem.alerted = price;
+            delete w.mem.sizeMiss;
+            journal({ t: now, k: "alert", kind: "BACK IN SIZE", name: item.name, sizes: [`${fmt(price)} (${pct}% off)`, ...item.sizes] });
+            backs++;
+          } catch (err) {
+            b.had = false; // retried at the next check
+            console.error(`[anf][ERROR] back-in-size alert failed for ${item.name}:`, err);
+          }
+        } else if (ev === "soldout" && hunt.stores && storeLocation && !(b.storeChecked && now - b.storeChecked < STORE_RECHECK_MS)) {
+          b.storeChecked = now;
+          soldOut++;
+          try {
+            await checkStoresForDeal(hunt, w.id, col, b);
+          } catch (err) {
+            if (err instanceof AnfBlockedError) throw err;
+            console.error(`[anf][ERROR] in-store look for ${b.info.name} failed: ${(err as Error).message}`);
+          }
+        }
+      }
+    }
+    saveState(STATE_NAME, state);
+    if (due.length) console.log(`[anf][deals][back] "${hunt.name}": ${due.length} of ${watched.length} watched deal(s) rechecked · ${backs} back in your size`);
+  };
+
+  // A deal you were sent just sold out online in your size: is it at one of your stores?
+  const checkStoresForDeal = async (hunt: AnfDealHunt, productId: string, col: AnfCollection, b: BackWatch): Promise<void> => {
+    const mine = yourSkus(hunt, productId, col, b.info.name);
+    if (!mine.length || !storeLocation || !hunt.stores) return;
+    await sleep(jitter(3000, 0.33));
+    const results = await searchStoreStock(
+      client,
+      { latitude: storeLocation.latitude, longitude: storeLocation.longitude, radiusMiles: hunt.stores.radiusMiles, shortSkus: mine.map((s) => s.shortSku) },
+      b.info.pdpUrl
+    );
+    const only = hunt.stores.storeNumbers;
+    const stores = only.length ? results.filter((st) => only.includes(st.storeNumber)) : results;
+    const rows: Array<{ store: (typeof stores)[number]; size: string; qty: number }> = [];
+    for (const st of [...stores].sort((a, c) => a.distanceMiles - c.distanceMiles)) {
+      for (const sku of mine) {
+        const qty = st.stock.find((x) => x.shortSku === sku.shortSku)?.quantity ?? 0;
+        if (qty > 0) rows.push({ store: st, size: sizeText(sku), qty });
+      }
+    }
+    if (!rows.length) {
+      console.log(`[anf][deals][back] ${b.info.name}: sold out online in your size, none at your stores`);
+      return;
+    }
+    const cw = col.colorways.find((x) => x.productId === productId);
+    await sendAnfDealStoreAlert(
+      hunt.name,
+      {
+        name: cw?.name || b.info.name,
+        color: cw?.color ?? "",
+        pdpUrl: b.info.pdpUrl,
+        collectionId: b.info.collectionId,
+        kicId: cw?.kicId || b.info.kicId,
+        imageUrl: cw?.imageUrl || "",
+        price: b.price,
+        original: b.info.original,
+        pct: percentOff(b.price, b.info.original),
+      },
+      rows,
+      discordOpts(hunt)
+    );
+    journal({ t: Date.now(), k: "alert", kind: "IN STORE", name: b.info.name, sizes: rows.map((r) => `${r.store.name} ${r.size} ×${r.qty}`) });
+  };
+
   const tick = async (fast: boolean) => {
     let firstHunt = true;
     for (const hunt of hunts) {
       if (health.paused(hunt.name)) continue;
       try {
         await scanHunt(hunt, firstHunt, fast);
+        await recheckBack(hunt);
         await health.ok(hunt.name);
       } catch (err) {
         await health.failed(hunt.name, err, client, `deal hunt "${hunt.name}"`);
@@ -476,7 +663,8 @@ export function describeHunt(h: AnfDealHunt): string {
     (h.sizes?.length ? ` in ${h.sizes.join("/")}` : " any size") +
     (h.bottomSizes?.length ? ` (bottoms ${h.bottomSizes.join("/")})` : "") +
     (h.lengths?.length && (h.sizes?.length || h.bottomSizes?.length) ? ` ${h.lengths.join("/")}` : "");
-  return `${h.name}: ${where}, ${rule}${sizes}`;
+  const stores = h.stores ? ` · in-store when sold out (${h.stores.storeNumbers.length ? `${h.stores.storeNumbers.length} stores` : `within ${h.stores.radiusMiles} mi`})` : "";
+  return `${h.name}: ${where}, ${rule}${sizes}${stores}`;
 }
 
 // Known A&F category ids (from the live site, 2026-12-12).

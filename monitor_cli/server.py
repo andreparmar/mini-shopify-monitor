@@ -24,6 +24,8 @@ def needed_secrets(config, env):
                 needed.add("ANF_SESSION")
     for h in anf.get("deals", []):
         needed.update(f"DISCORD_WEBHOOK_{l}" for l in h.get("discord", []))
+        if h.get("stores"):
+            needed.add("ANF_STORE_LOCATION")
     alerts = anf.get("accountAlerts")
     if alerts:
         needed.update(f"DISCORD_WEBHOOK_{l}" for l in alerts.get("discord", []))

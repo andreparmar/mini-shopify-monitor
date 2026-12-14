@@ -35,6 +35,11 @@ function validateDeals(anf: AnfConfig): void {
     if (!h.discord?.length) throw new Error(`${label}: deal alerts go to Discord only — add a Discord webhook to this hunt in cli.py`);
     if (h.minPercentOff !== undefined && !(Number.isFinite(h.minPercentOff) && h.minPercentOff >= 0 && h.minPercentOff <= 100)) throw new Error(`${label}: minPercentOff must be 0-100`);
     if (h.maxPrice !== undefined && !(Number.isFinite(h.maxPrice) && h.maxPrice > 0)) throw new Error(`${label}: maxPrice must be a dollar amount`);
+    if (h.stores !== undefined) {
+      const st = h.stores;
+      if (typeof st !== "object" || st === null || !(Number.isFinite(st.radiusMiles) && st.radiusMiles > 0 && st.radiusMiles <= 250)) throw new Error(`${label}: stores.radiusMiles must be 1-250`);
+      if (!Array.isArray(st.storeNumbers) || st.storeNumbers.some((n) => !/^\d+$/.test(String(n)))) throw new Error(`${label}: stores.storeNumbers must be a list of A&F store numbers ([] = every store in the radius)`);
+    }
     if (h.everyone !== undefined) {
       const e = h.everyone;
       if (typeof e !== "object" || e === null) throw new Error(`${label}: everyone must be { percentOff?, drop? }`);

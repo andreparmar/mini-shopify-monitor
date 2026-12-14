@@ -633,7 +633,7 @@ export async function sendAnfStockChangeAlert(colorway: AnfColorway, changes: An
 //   78% off $50 · clearance $12.97 + extra 15% off in bag · was $14.97 · lowest yet
 //   In stock: L Regular ×23
 export interface AnfDealItem {
-  kind: "PRICE ERROR" | "PRICE DROP" | "NEW DEAL" | "DEAL" | "TARGET HIT";
+  kind: "PRICE ERROR" | "PRICE DROP" | "NEW DEAL" | "DEAL" | "TARGET HIT" | "BACK IN SIZE";
   name: string;
   color: string;
   pdpUrl: string;
@@ -649,11 +649,13 @@ export interface AnfDealItem {
   sizes: string[]; // "L Regular ×23"
   coupon?: string | null; // "🎟️ $79 with your …" / "🎟️ Add $12 more to use …"
   everyone?: string | null; // why this one pings @everyone ("85% off", "price fell 45%")
+  sentBefore?: boolean; // BACK IN SIZE: you were sent this deal before it sold out
 }
 
 const dealMoney = (n: number) => `$${Number.isInteger(n) ? n : n.toFixed(2)}`;
-const DEAL_ICON: Record<AnfDealItem["kind"], string> = { "PRICE ERROR": "🚨", "PRICE DROP": "📉", "NEW DEAL": "🆕", DEAL: "💸", "TARGET HIT": "🎯" };
-const DEAL_COLOR: Record<AnfDealItem["kind"], number> = { "PRICE ERROR": 0xe74c3c, "PRICE DROP": 0x2ecc71, "NEW DEAL": 0x1abc9c, DEAL: 0xf1c40f, "TARGET HIT": 0xe91e63 };
+const DEAL_ICON: Record<AnfDealItem["kind"], string> = { "PRICE ERROR": "🚨", "PRICE DROP": "📉", "NEW DEAL": "🆕", DEAL: "💸", "TARGET HIT": "🎯", "BACK IN SIZE": "🔁" };
+const DEAL_COLOR: Record<AnfDealItem["kind"], number> = { "PRICE ERROR": 0xe74c3c, "PRICE DROP": 0x2ecc71, "NEW DEAL": 0x1abc9c, DEAL: 0xf1c40f, "TARGET HIT": 0xe91e63, "BACK IN SIZE": 0x00b894 };
+const DEAL_LABEL: Partial<Record<AnfDealItem["kind"], string>> = { "PRICE ERROR": "POSSIBLE PRICE ERROR", "BACK IN SIZE": "BACK IN YOUR SIZE" };
 
 export function describeDeal(d: AnfDealItem): string[] {
   const off = d.original && d.pct ? `${d.pct}% off ${dealMoney(d.original)}` : "";
@@ -702,7 +704,7 @@ export function buildAnfDealDiscordPayload(
   firstScan = false,
   now = new Date()
 ): Record<string, unknown> {
-  const label = d.kind === "PRICE ERROR" ? "POSSIBLE PRICE ERROR" : d.kind;
+  const label = DEAL_LABEL[d.kind] ?? d.kind;
   const appLink = anfAppLink({ collectionId: d.collectionId, kicId: d.kicId, pdpUrl: d.pdpUrl, imageUrl: d.imageUrl, name: d.name });
   const fields: Array<{ name: string; value: string; inline: boolean }> = [
     { name: "Price", value: `**${dealMoney(d.price)}**`, inline: true },
@@ -734,6 +736,9 @@ export function buildAnfDealDiscordPayload(
         description: [
           tags.join(" · "),
           ...(d.kind === "PRICE ERROR" ? ["⚠️ Price errors get fixed or cancelled fast — check out now if you want it."] : []),
+          ...(d.kind === "BACK IN SIZE"
+            ? [d.sentBefore ? "It sold out in your size after you were sent it — it's back, still at the deal price." : "Your size just came in at the deal price."]
+            : []),
           ...(lowStockLine(d.sizes) ? [lowStockLine(d.sizes)!] : []),
         ].join("\n").slice(0, 4096),
         color: DEAL_COLOR[d.kind],
@@ -774,6 +779,64 @@ async function postDealToDiscord(what: string, payload: unknown, discord: DealDi
 
 export async function sendAnfDealAlert(huntName: string, deal: AnfDealItem, firstScan: boolean, discord: DealDiscord): Promise<void> {
   await postDealToDiscord(`${deal.kind} ${deal.name} ${dealMoney(deal.price)}`, buildAnfDealDiscordPayload(huntName, deal, discord, firstScan), discord);
+  stats.alert("DEAL");
+}
+
+// A deal you were sent sold out online in your size, but one of your stores has it:
+//   A&F Deal Hunt · Men's Deals
+//   Essential Short                          (title → opens the A&F app)
+//   🏬 SOLD OUT ONLINE — IN STORE · Navy
+//   Online it was $11.02 | Off 78%
+//   Your stores: **Brandon Exchange** — L Regular ×2 · 12 mi · 813-…
+export interface AnfDealStoreItem {
+  name: string;
+  color: string;
+  pdpUrl: string;
+  collectionId: string;
+  kicId: string;
+  imageUrl: string;
+  price: number;
+  original: number | null;
+  pct: number;
+}
+export interface AnfDealStoreRow {
+  store: AnfStoreStock;
+  size: string;
+  qty: number;
+}
+
+export function buildAnfDealStorePayload(huntName: string, d: AnfDealStoreItem, rows: AnfDealStoreRow[], opts: { username?: string; avatarUrl?: string }, now = new Date()): Record<string, unknown> {
+  const lines = rows.map((r) => `**${anfStoreName(r.store)}** — ${r.size} ×${r.qty} · ${Math.round(r.store.distanceMiles)} mi${r.store.phone ? ` · ${r.store.phone}` : ""}`);
+  return {
+    username: (opts.username || "Abercrombie & Fitch").slice(0, 80),
+    ...(opts.avatarUrl ? { avatar_url: opts.avatarUrl } : {}),
+    allowed_mentions: { parse: [] },
+    embeds: [
+      {
+        author: { name: `A&F Deal Hunt · ${huntName}`.slice(0, 256) },
+        title: d.name.slice(0, 256),
+        url: anfAppLink({ collectionId: d.collectionId, kicId: d.kicId, pdpUrl: d.pdpUrl, imageUrl: d.imageUrl, name: d.name }),
+        description: [
+          [`🏬 **SOLD OUT ONLINE — IN STORE**`, d.color ? titleCase(d.color) : ""].filter(Boolean).join(" · "),
+          "Store prices can differ from online — call to check the price and ask them to hold it.",
+        ].join("\n"),
+        color: 0x3498db,
+        fields: [
+          { name: "Online it was", value: `**${dealMoney(d.price)}**`, inline: true },
+          { name: "Off", value: d.pct ? `**${d.pct}%**` : "—", inline: true },
+          { name: "Your stores", value: clampField(lines, "—"), inline: false },
+          { name: "Links", value: `[Open in the A&F app](${anfAppLinkShort(d)}) · [Web](${d.pdpUrl.split("?")[0]})`, inline: false },
+        ],
+        ...productImage(d.imageUrl),
+        footer: { text: `Abercrombie & Fitch Deal Hunter${d.kicId ? ` · #${d.kicId.replace(/^KIC_/, "")}` : ""}` },
+        timestamp: now.toISOString(),
+      },
+    ],
+  };
+}
+
+export async function sendAnfDealStoreAlert(huntName: string, d: AnfDealStoreItem, rows: AnfDealStoreRow[], discord: DealDiscord): Promise<void> {
+  await postDealToDiscord(`IN STORE ${d.name}`, buildAnfDealStorePayload(huntName, d, rows, discord), discord);
   stats.alert("DEAL");
 }
 

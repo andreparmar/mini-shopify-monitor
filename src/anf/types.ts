@@ -149,6 +149,9 @@ export interface AnfDealHunt {
   include?: string[]; // name must contain one of these (e.g. ["hoodie", "sweater"])
   exclude?: string[]; // never these (e.g. ["tank", "sock"])
   discord?: string[]; // Discord webhook labels for deal alerts
+  // When a deal you were sent sells out online in your size, look at these stores (centred
+  // on ANF_STORE_LOCATION, like watches) and post if one has it.
+  stores?: AnfStoreWatch;
   // @everyone in Discord for the big ones (never on the hunt's first scan). Set = on; a
   // possible price error always pings.
   everyone?: {

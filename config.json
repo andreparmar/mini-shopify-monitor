@@ -120,6 +120,19 @@
         "everyone": {
           "percentOff": 80,
           "drop": 40
+        },
+        "stores": {
+          "radiusMiles": 55,
+          "storeNumbers": [
+            "10974",
+            "11409",
+            "11419"
+          ],
+          "storeNames": {
+            "10974": "Brandon Exchange",
+            "11409": "International Plaza, Tampa",
+            "11419": "Mall at Millenia, Orlando"
+          }
         }
       },
       {
@@ -142,6 +155,19 @@
         "everyone": {
           "percentOff": 80,
           "drop": 40
+        },
+        "stores": {
+          "radiusMiles": 55,
+          "storeNumbers": [
+            "10974",
+            "11409",
+            "11419"
+          ],
+          "storeNames": {
+            "10974": "Brandon Exchange",
+            "11409": "International Plaza, Tampa",
+            "11419": "Mall at Millenia, Orlando"
+          }
         }
       }
     ],

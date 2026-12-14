@@ -38,7 +38,21 @@ def hunt_sizes(h):
         tops += f"  ({'/'.join(h['lengths'])})"
     return tops
 
-def ask_hunt(current=None):
+def watch_stores(config):
+    """The stores your watches use (the same picked stores for deals)."""
+    for w in anf_config(config).get("watches", []):
+        if w.get("stores"):
+            return w["stores"]
+    return None
+
+def store_names(st):
+    nums = st.get("storeNumbers", [])
+    if not nums:
+        return f"every store within {st.get('radiusMiles', 55)} mi"
+    names = st.get("storeNames", {})
+    return ", ".join(names.get(n, f"store #{n}") for n in nums)
+
+def ask_hunt(current=None, config=None):
     cur = current or {}
     name = ui.ask("Name for this hunt:", default=cur.get("name", "Men's deals"))
     if not name:
@@ -125,6 +139,16 @@ def ask_hunt(current=None):
         if e_pct is None or e_drop is None:
             return None
         hunt["everyone"] = {**({"percentOff": int(e_pct)} if e_pct.strip() else {}), **({"drop": int(e_drop)} if e_drop.strip() else {})}
+    stores = cur.get("stores") or (watch_stores(config) if config else None)
+    if stores:
+        ui.hint(f"When a deal you were sent sells out online in your size, look at {store_names(stores)} and post if one has it.")
+        on = ui.confirm("Check your stores when a deal sells out online?", default=True)
+        if on is None:
+            return None
+        if on:
+            hunt["stores"] = stores
+    else:
+        ui.hint("In-store check for sold-out deals: pick stores on a watch first (Watches → in-store), then edit this hunt.")
     ui.hint("Deal alerts go to Discord only (your phone stays for restocks).")
     picked = pick_anf_discord(cur.get("discord", []), purpose="these deals", allow_none=False)
     if not picked:
@@ -142,6 +166,8 @@ def show_hunt(h):
             ["Your sizes", hunt_sizes(h)],
             ["Only", ", ".join(h.get("include", [])) or "—"],
             ["Never", ", ".join(h.get("exclude", [])) or "—"],
+            ["Back in size", "rechecked for a week after it sells out (3 days if your size was never in)"],
+            ["In-store", store_names(h["stores"]) if h.get("stores") else "off"],
             ["Discord", ", ".join(h.get("discord", []))],
         ],
     )
@@ -197,7 +223,7 @@ def hunt_screen(i):
                 save_config(config)
                 return
         elif action == "edit":
-            new = ask_hunt(h)
+            new = ask_hunt(h, config)
             if new:
                 hunts[i] = new
                 save_config(config)
@@ -217,7 +243,7 @@ def deals_screen():
         if choice is None:
             return
         if choice == "add":
-            h = ask_hunt()
+            h = ask_hunt(None, config)
             if h:
                 if any(x["name"] == h["name"] for x in hunts):
                     ui.err("A hunt with that name already exists.")

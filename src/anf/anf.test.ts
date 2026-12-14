@@ -1192,3 +1192,86 @@ test("deal queries can sort newest (fast lane) or cheapest (full scan)", () => {
   assert.match(buildCategoryQuery("12204", 0), /sort: "pricelow2high"/);
   assert.match(buildCategoryQuery("12204", 0, "newest"), /sort: "newest"/);
 });
+
+// ── Back in your size + in-store for sold-out deals ───────────────────────────
+import { backEvent, backExpired, backInterval, enrollBack, pickDue, INTERVAL_MS, POSTED_WATCH_MS, MISSED_WATCH_MS, REALERT_GAP_MS, type BackWatch } from "./dealwatch";
+import { yourSkus, livePriceOf } from "./deals";
+import { buildAnfDealStorePayload } from "../notifier";
+
+const backInfo = { name: "Tee", collectionId: "1", pdpUrl: "https://www.abercrombie.com/shop/us/p/x", kicId: "KIC_1", original: 50, bagPct: 0, how: "clearance" };
+
+test("back-in-size: the first check only records; a sold-out sent deal coming back alerts", () => {
+  const now = 1_000_000_000;
+  const w = enrollBack(undefined, { price: 10, posted: true, had: null, info: backInfo }, now);
+  assert.equal(w.checked, 0, "never checked = due right away");
+  assert.equal(w.until, now + POSTED_WATCH_MS);
+  assert.equal(backEvent(w, true, now), null, "first check after a deploy: no flood");
+  assert.equal(backEvent({ ...w, had: true }, false, now), "soldout");
+  assert.equal(backEvent({ ...w, had: false }, true, now), "back");
+  assert.equal(backEvent({ ...w, had: false, lastAlert: now - 60_000 }, true, now), null, "flapping stock doesn't re-ping");
+  assert.equal(backEvent({ ...w, had: false, lastAlert: now - REALERT_GAP_MS }, true, now), "back");
+  assert.equal(backEvent({ ...w, had: true, posted: false }, false, now), null, "never sent: selling out means nothing");
+  assert.equal(backEvent({ ...w, had: false, posted: false }, true, now), "back", "a deal that never had your size: your size came in");
+});
+
+test("back-in-size: a missed-size deal watches 3 days; sending it upgrades to a week", () => {
+  const now = 5_000_000_000;
+  const miss = enrollBack(undefined, { price: 10, posted: false, had: false, info: backInfo }, now);
+  assert.equal(miss.until, now + MISSED_WATCH_MS);
+  assert.equal(miss.checked, now);
+  const sent = enrollBack({ ...miss, lastAlert: now - 1 }, { price: 9, posted: true, had: true, info: backInfo }, now + 10);
+  assert.equal(sent.posted, true);
+  assert.equal(sent.until, now + 10 + POSTED_WATCH_MS);
+  assert.equal(sent.lastAlert, now - 1, "keeps the re-alert gap");
+  assert.equal(enrollBack(sent, { price: 9, posted: false, had: false, info: backInfo }, now + 20).posted, true, "a later size miss keeps it a sent deal");
+});
+
+test("back-in-size: sold-out sent deals are checked most; budget picks the most overdue", () => {
+  const now = 10_000_000_000;
+  const mk = (id: string, b: Partial<BackWatch>) => ({ id, back: { price: 10, until: now + 1e9, posted: false, had: false, checked: now, info: backInfo, ...b } as BackWatch });
+  const hot = mk("hot", { posted: true, had: false, checked: now - INTERVAL_MS.postedSoldOut });
+  const cold = mk("cold", { posted: false, had: false, checked: now - INTERVAL_MS.neverHad });
+  const fresh = mk("fresh", { posted: true, had: false, checked: now - 60_000 });
+  const instock = mk("instock", { posted: true, had: true, checked: now - 2 * INTERVAL_MS.inStock });
+  const unknown = mk("unknown", { had: null, checked: 0 });
+  assert.equal(backInterval(hot.back), INTERVAL_MS.postedSoldOut);
+  assert.ok(INTERVAL_MS.postedSoldOut < INTERVAL_MS.inStock && INTERVAL_MS.inStock < INTERVAL_MS.neverHad);
+  assert.deepEqual(pickDue([cold, fresh, hot, instock, unknown], now, 10).map((x) => x.id), ["unknown", "instock", "hot", "cold"], "equally overdue: the deal you were sent first");
+  assert.equal(pickDue([cold, fresh, hot, instock, unknown], now, 2).length, 2, "never more than the budget");
+  assert.ok(!pickDue([fresh], now, 10).length, "not due yet");
+});
+
+test("back-in-size watch ends after its window or when the price goes back up", () => {
+  const w = enrollBack(undefined, { price: 10, posted: true, had: false, info: backInfo }, 0);
+  assert.equal(backExpired(w, 10, 1), false);
+  assert.equal(backExpired(w, 10.2, 1), false, "pennies of drift isn't a price rise");
+  assert.equal(backExpired(w, 25, 1), true, "back to full price: no longer a deal");
+  assert.equal(backExpired(w, undefined, POSTED_WATCH_MS + 1), true);
+});
+
+test("yourSkus keeps sold-out sizes (for the store look); livePriceOf applies the bag promo", () => {
+  const sku = (size: string, length: string | null, inv: number, price = "$20") => ({ shortSku: `${size}${length}`, productId: "p", size, length, label: "", inventory: inv, inventoryStatus: "", available: inv > 0, orderNote: null, price, originalPrice: null, memberPrice: null, memberLabel: null });
+  const col = { colorways: [], skus: [sku("L", "Regular", 0), sku("XL", "Regular", 2), sku("M", "Regular", 5)] } as any;
+  const hunt = { name: "h", sizes: ["L", "XL"], lengths: ["Regular"] };
+  assert.deepEqual(yourSkus(hunt, "p", col).map((s) => s.size), ["L", "XL"]);
+  assert.deepEqual(sizesInStock(hunt, "p", col).map((s) => s.size), ["XL"]);
+  assert.equal(livePriceOf([sku("L", null, 1, "$20")], 15, 99), 17);
+  assert.equal(livePriceOf([], 0, 99), 99);
+});
+
+test("BACK IN SIZE embed says why; in-store embed lists your stores with the price caveat", () => {
+  const base: any = { kind: "BACK IN SIZE", name: "Tee", color: "navy", pdpUrl: "https://www.abercrombie.com/shop/us/p/x?a=1", collectionId: "1", kicId: "KIC_1-2-3-4", imageUrl: "https://img/x.jpg", price: 9, original: 50, pct: 82, how: "clearance", was: null, lowest: false, sizes: ["L Regular ×1"], sentBefore: true };
+  const e: any = (buildAnfDealDiscordPayload("Men's", base, {}) as any).embeds[0];
+  assert.match(e.description, /🔁 \*\*BACK IN YOUR SIZE\*\*/);
+  assert.match(e.description, /sold out in your size after you were sent it/);
+  assert.match((buildAnfDealDiscordPayload("Men's", { ...base, sentBefore: false }, {}) as any).embeds[0].description, /Your size just came in/);
+
+  const store: any = { storeNumber: "1", name: "The Mall At Millenia", city: "Orlando", state: "FL", distanceMiles: 12.4, phone: "813-555-0100", stock: [] };
+  const p: any = buildAnfDealStorePayload("Men's", base, [{ store, size: "L Regular", qty: 2 }], {});
+  const se = p.embeds[0];
+  assert.match(se.description, /SOLD OUT ONLINE — IN STORE/);
+  assert.match(se.description, /Store prices can differ/);
+  assert.equal(se.fields.find((f: any) => f.name === "Your stores").value, "**Mall at Millenia, Orlando** — L Regular ×2 · 12 mi · 813-555-0100");
+  assert.equal(se.image.url, "https://img/x.jpg");
+  assert.deepEqual(p.allowed_mentions, { parse: [] });
+});
