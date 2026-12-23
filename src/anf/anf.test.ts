@@ -958,9 +958,12 @@ test("deal hunter: what counts as a deal, a drop, a price error — and nothing 
   assert.deepEqual(later.map((c) => [c.listing.productId, c.kind, c.was]), [["e", "PRICE DROP", 17]]);
   assert.equal(later[0].price, 12.75);
 
-  // A price halving between scans is flagged even below the % threshold.
-  const halved = findDeals({ ...hunt, minPercentOff: 90 }, [L("b", 50, 14)], { b: { price: 30, low: 30, seen: now } }, now);
+  // A price halving between scans to 75%+ off is flagged even below the % threshold…
+  const halved = findDeals({ ...hunt, minPercentOff: 90 }, [L("b", 50, 10)], { b: { price: 30, low: 30, seen: now } }, now);
   assert.equal(halved[0].kind, "PRICE ERROR");
+  assert.equal(halved[0].errorBy, "halved");
+  // …but a halving to ~50–74% off is A&F's normal sale (2026-12-23: $75 → $35 cardigans).
+  assert.equal(findDeals({ ...hunt, minPercentOff: 90 }, [L("b", 50, 14)], { b: { price: 30, low: 30, seen: now } }, now).length, 0);
 
   // Your size wasn't in stock at this price: not re-checked for 6 h.
   const miss = { a: { price: 15, low: 15, seen: now, sizeMiss: { price: 15, at: now - 60_000 } } };
@@ -1195,7 +1198,7 @@ test("deal queries can sort newest (fast lane) or cheapest (full scan)", () => {
 
 // ── Back in your size + in-store for sold-out deals ───────────────────────────
 import { backEvent, backExpired, backInterval, enrollBack, pickDue, INTERVAL_MS, POSTED_WATCH_MS, MISSED_WATCH_MS, REALERT_GAP_MS, type BackWatch } from "./dealwatch";
-import { yourSkus, livePriceOf } from "./deals";
+import { yourSkus, livePriceOf, applySaleWave, limitEveryone, SALE_WAVE_MIN } from "./deals";
 import { buildAnfDealStorePayload } from "../notifier";
 
 const backInfo = { name: "Tee", collectionId: "1", pdpUrl: "https://www.abercrombie.com/shop/us/p/x", kicId: "KIC_1", original: 50, bagPct: 0, how: "clearance" };
@@ -1274,4 +1277,24 @@ test("BACK IN SIZE embed says why; in-store embed lists your stores with the pri
   assert.equal(se.fields.find((f: any) => f.name === "Your stores").value, "**Mall at Millenia, Orlando** — L Regular ×2 · 12 mi · 813-555-0100");
   assert.equal(se.image.url, "https://img/x.jpg");
   assert.deepEqual(p.allowed_mentions, { parse: [] });
+});
+
+test("sale wave: many 40%+ drops at once are price drops with one @everyone, not price errors", () => {
+  const c = (id: string, price: number, was: number | null, errorBy?: "halved" | "deep"): any => ({ listing: { productId: id }, price, how: "", pct: 80, kind: errorBy ? "PRICE ERROR" : "PRICE DROP", was, lowest: false, ...(errorBy ? { errorBy } : {}) });
+  const few = [c("a", 10, 40, "halved"), c("b", 20, 50)];
+  assert.equal(applySaleWave(few), 0);
+  assert.equal(few[0].kind, "PRICE ERROR", "one halving on its own can still be an error");
+  const many = [c("deep", 2, 40, "deep"), ...Array.from({ length: SALE_WAVE_MIN }, (_, i) => c(`h${i}`, 10, 40, "halved"))];
+  assert.equal(applySaleWave(many), SALE_WAVE_MIN + 1);
+  assert.ok(many.slice(1).every((x) => x.kind === "PRICE DROP"), "halvings in a wave are drops");
+  assert.equal(many[0].kind, "PRICE ERROR", "85%+ off stays a possible error");
+
+  const items = Array.from({ length: 10 }, (_, i) => ({ kind: "PRICE DROP", everyone: i < 6 ? "price fell 60% ($40 → $16)" : i < 9 ? "82% off" : null as string | null }));
+  const out = limitEveryone(items, 12);
+  assert.equal(out[0].everyone, "A&F sale just started — 12 items marked down at once");
+  assert.ok(out.filter((x) => x.everyone).length <= 3, "never more than 3 @everyone per scan");
+  assert.ok(!out.some((x) => x.everyone?.startsWith("price fell")), "no per-item drop pings in a wave");
+
+  const calm = limitEveryone(Array.from({ length: 6 }, () => ({ kind: "DEAL", everyone: "85% off" as string | null })), 0);
+  assert.equal(calm.filter((x) => x.everyone).length, 3, "cap applies outside a wave too");
 });

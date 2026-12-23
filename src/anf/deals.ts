@@ -173,7 +173,17 @@ export interface DealCandidate {
   kind: DealKind;
   was: number | null; // previous scan's price, when it dropped
   lowest: boolean; // lowest price this hunt has ever seen for it
+  errorBy?: "deep" | "cheap" | "halved"; // why it's a possible price error
 }
+
+// A price halving between scans only reads as a possible price error when it's also this
+// deep. 2026-12-23: A&F's overnight sale took regular items ~50% off at once ($75 → $35),
+// and every one was flagged PRICE ERROR with @everyone. That's a sale, not an error.
+const HALVED_ERROR_MIN_PCT = 75;
+// This many deals dropping 40%+ in one scan = A&F started a sale (a "wave"): halvings are
+// plain PRICE DROPs, per-item "price fell" @everyones are off, and one @everyone says so.
+export const SALE_WAVE_MIN = 8;
+const MAX_EVERYONE_PER_SCAN = 3; // past this, the rest post without @everyone
 
 const KIND_RANK: Record<AnfDealItem["kind"], number> = { "PRICE ERROR": 0, "TARGET HIT": 1, "PRICE DROP": 2, "BACK IN SIZE": 3, "NEW DEAL": 3, DEAL: 4 };
 
@@ -187,8 +197,10 @@ export function findDeals(hunt: AnfDealHunt, listings: DealListing[], memory: Re
     const { price, how } = best;
     const pct = percentOff(price, l.original);
     const prev = memory[l.productId];
-    // A price error looks like: 85%+ off, under $3, or the price halving between two scans.
-    const errorish = pct >= 85 || price < 3 || (prev !== undefined && price <= prev.price * 0.5);
+    // A price error looks like: 85%+ off, under $3, or the price halving between two scans
+    // to 75%+ off. A halving to 50–74% off is A&F's normal sale pattern, not an error.
+    const errorBy = pct >= 85 ? "deep" : price < 3 ? "cheap" : prev !== undefined && price <= prev.price * 0.5 && pct >= HALVED_ERROR_MIN_PCT ? "halved" : undefined;
+    const errorish = errorBy !== undefined;
     const qualifies = pct >= minPct || (hunt.maxPrice !== undefined && price <= hunt.maxPrice);
     if (!qualifies && !errorish) continue;
     if (prev?.alerted !== undefined && price >= prev.alerted * 0.97) continue; // already told you at this price
@@ -202,9 +214,38 @@ export function findDeals(hunt: AnfDealHunt, listings: DealListing[], memory: Re
       kind: errorish ? "PRICE ERROR" : prev === undefined ? "NEW DEAL" : dropped ? "PRICE DROP" : "DEAL",
       was: dropped ? prev.price : null,
       lowest: prev === undefined || price < prev.low,
+      ...(errorBy ? { errorBy } : {}),
     });
   }
   return out.sort((a, b) => KIND_RANK[a.kind] - KIND_RANK[b.kind] || b.pct - a.pct || a.price - b.price);
+}
+
+// A sale wave: many deals fell 40%+ since the last scan at once. Returns how many, and when
+// it's a wave, turns halving-based "price errors" into PRICE DROPs (in place).
+export function applySaleWave(candidates: DealCandidate[]): number {
+  const n = candidates.filter((c) => c.was !== null && c.price <= c.was * 0.6).length;
+  if (n < SALE_WAVE_MIN) return 0;
+  for (const c of candidates) if (c.errorBy === "halved") c.kind = "PRICE DROP";
+  return n;
+}
+
+// @everyone limits for one scan: in a wave, no per-item "price fell" pings (one wave ping
+// instead, on the best deal); and never more than MAX_EVERYONE_PER_SCAN in total.
+export function limitEveryone<T extends { everyone?: string | null; kind?: string }>(sorted: T[], wave: number): T[] {
+  let pinged = 0;
+  for (const it of sorted) {
+    if (wave && it.everyone?.startsWith("price fell")) it.everyone = null;
+    if (it.everyone && ++pinged > MAX_EVERYONE_PER_SCAN) it.everyone = null;
+  }
+  // The wave ping rides on the first post (unless that one is a real possible price error).
+  if (wave && sorted.length && sorted[0].kind !== "PRICE ERROR") {
+    if (!sorted[0].everyone && pinged >= MAX_EVERYONE_PER_SCAN) {
+      const last = [...sorted].reverse().find((x) => x.everyone);
+      if (last) last.everyone = null; // keep the total within the cap
+    }
+    sorted[0].everyone = `A&F sale just started — ${wave} items marked down at once`;
+  }
+  return sorted;
 }
 
 // Why a deal pings @everyone, or null. Only when the hunt has `everyone` set, never on the
@@ -362,6 +403,8 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
     if (!fast) state.promosInitialized = true;
 
     const candidates = hs.initialized ? findDeals(hunt, listings, hs.products, now) : [];
+    const wave = applySaleWave(candidates);
+    if (wave) console.log(`[anf][deals] "${hunt.name}": sale wave — ${wave} items fell 40%+ since the last scan (posted as price drops, one @everyone)`);
     // A first scan posts everything on sale — except what was already posted at this price.
     const firstRunBest = hs.initialized
       ? []
@@ -457,7 +500,10 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
     // Discord only (owner's choice: the phone stays for restocks, and ntfy's daily cap is
     // kept for them). One message per deal, every deal in your sizes, best first. Each is
     // marked sent on its own, so a failed send is retried next scan without repeats.
-    const toSend = [...items].sort((a, b) => Number(!!b.everyone) - Number(!!a.everyone) || KIND_RANK[a.kind] - KIND_RANK[b.kind] || b.pct - a.pct);
+    const toSend = limitEveryone(
+      [...items].sort((a, b) => Number(!!b.everyone) - Number(!!a.everyone) || KIND_RANK[a.kind] - KIND_RANK[b.kind] || b.pct - a.pct),
+      wave
+    );
     let sent = 0;
     for (const it of toSend) {
       if (sent > 0) await sleep(SEND_GAP_MS);
