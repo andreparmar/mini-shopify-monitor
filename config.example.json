@@ -1,0 +1,18 @@
+{
+  "stores": [],
+  "anf": {
+    "intervalSeconds": 45,
+    "intervalRangeSeconds": [30, 60],
+    "watches": [],
+    "discordUsername": "Abercrombie & Fitch",
+    "deals": [
+      {
+        "name": "Men's Deals",
+        "categories": ["12202", "12204"],
+        "sizes": ["L"],
+        "minPercentOff": 60,
+        "discord": ["PRICE_DEALS"]
+      }
+    ]
+  }
+}

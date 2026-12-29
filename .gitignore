@@ -6,3 +6,5 @@ data/
 __pycache__/
 .DS_Store
 .config-unsent
+# Live settings are on the server; this is cli.py's local mirror.
+config.json

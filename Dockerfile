@@ -16,8 +16,9 @@ ENV NODE_ENV=production
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY --from=build /app/dist ./dist
-# Only seeds the live settings on the first boot (they live on the volume: data/config.json).
-COPY config.json ./
+# The live settings are on the volume (data/config.json) — edited from Discord and cli.py,
+# never in this public repo. This example only seeds a brand-new, empty volume.
+COPY config.example.json ./
 ENV PORT=8080
 EXPOSE 8080
 # Saved stock state lives in /app/data (a Fly volume, see fly.toml) so it survives deploys.
