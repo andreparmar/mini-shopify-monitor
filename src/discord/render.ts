@@ -51,6 +51,21 @@ export function liveView(m: { mine: AnfSku[]; own: AnfSku[]; whose: string }, po
   return { soldOut: !avail.length, price, lines };
 }
 
+// Other colors of the same item that have YOUR sizes in stock (same request — no extra cost).
+export function otherColorsLine(col: AnfCollection, productId: string, mine: AnfSku[]): string | null {
+  const want = new Set(mine.map((s) => `${s.size}|${s.length ?? ""}`));
+  if (!want.size) return null;
+  const hits: string[] = [];
+  for (const cw of col.colorways) {
+    if (cw.productId === productId) continue;
+    const have = col.skus.filter((s) => s.productId === cw.productId && s.available && want.has(`${s.size}|${s.length ?? ""}`));
+    if (!have.length) continue;
+    const price = lowestPrice(have);
+    hits.push(`${cw.color ? cw.color.replace(/\b([a-z])/g, (m) => m.toUpperCase()) : cw.productId}${price !== null ? ` ${fmt(price)}` : ""} (${have.map(sz).join(", ")})`);
+  }
+  return hits.length ? `🎨 Your size in other colors: ${hits.slice(0, 6).join(" · ")}${hits.length > 6 ? ` · +${hits.length - 6} more` : ""}` : null;
+}
+
 export function upsertField(embed: any, name: string, value: string, before = "Links"): any {
   const fields = [...(embed?.fields ?? [])].filter((f: any) => f.name !== name);
   const at = fields.findIndex((f: any) => f.name === before);

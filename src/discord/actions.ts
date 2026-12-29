@@ -17,7 +17,7 @@ import { T, onPost, privately, problem, reply, say, userOf, type Done, type Inte
 import { anfConfig, forgetConfigCache, huntByKey, liveBatch, liveCollection, liveSearch, liveStats, liveStores, mySizes, storesFor, watchesFor, type Mine } from "./live";
 import { findPost, forgetPost, markPosts, SOLD_OUT_COLOR, withBagButton, withStatus } from "./posts";
 import { getPrefs, muteProduct, muteWord } from "./prefs";
-import { BAG_URL, COLOR, bagEmbed, bestPriceView, dealListLines, liveView, postedPriceOf, productEmbed, rewardsEmbed, storeLines, storeRows, ts, upsertField, type DealRow } from "./render";
+import { BAG_URL, COLOR, otherColorsLine, bagEmbed, bestPriceView, dealListLines, liveView, postedPriceOf, productEmbed, rewardsEmbed, storeLines, storeRows, ts, upsertField, type DealRow } from "./render";
 import { discord } from "./rest";
 
 export const APPLY_NOTE = "-# Applying now — the monitor restarts in ~10 s to pick it up (nothing is lost).";
@@ -45,7 +45,8 @@ export async function load(ref: Pick<ItemRef, "collectionId" | "productId" | "ct
 export function refreshedPost(embed: any, components: any[] | undefined, l: Loaded): { embed: any; components: any[] | undefined; soldOut: boolean } {
   const posted = postedPriceOf(embed);
   const v = liveView(l.m, posted, l.at);
-  let e = upsertField(embed, "🔄 Live check", v.lines.join("\n"));
+  const colors = l.col?.colorways ? otherColorsLine(l.col, l.m.own[0]?.productId ?? "", l.m.mine) : null;
+  let e = upsertField(embed, "🔄 Live check", [...v.lines, ...(colors ? [colors] : [])].join("\n"));
   const t = ts(l.at, "t");
   if (v.soldOut) {
     e = withStatus(e, `⛔ **SOLD OUT in your size** · ${t}`, SOLD_OUT_COLOR);

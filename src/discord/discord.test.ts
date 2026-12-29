@@ -333,3 +333,19 @@ test("admin API: no token → refused; with it → read and validated save", asy
     server.close();
   }
 });
+
+test("other colors that have your sizes in stock are listed", async () => {
+  const { otherColorsLine } = await import("./render");
+  const cw = (productId: string, color: string) => ({ productId, name: "Hoodie", color, kicId: "", storeItemNumber: null, webItemNumber: null, pdpUrl: "", imageUrl: "", gender: "M", hidden: false });
+  const col: any = {
+    collectionId: "1", pageProductId: "a", sizeHeading: "Size", lengthHeading: null, sizes: [], lengths: [],
+    colorways: [cw("a", "olive"), cw("b", "heather gray"), cw("c", "navy")],
+    skus: [
+      sku({ shortSku: "1", productId: "a", available: false }),
+      sku({ shortSku: "2", productId: "b", price: "$40" }),
+      sku({ shortSku: "3", productId: "c", size: "S" }),
+    ],
+  };
+  assert.equal(otherColorsLine(col, "a", [col.skus[0]]), "🎨 Your size in other colors: Heather Gray $40 (L Regular)");
+  assert.equal(otherColorsLine(col, "a", []), null);
+});
