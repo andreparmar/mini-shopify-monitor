@@ -13,7 +13,7 @@ import { searchStoreStock, type AnfStoreStock } from "../anf/stores";
 import { CATALOG_BFF, buildDealSearchQuery, parseDealPage, yourSkus, type DealListing } from "../anf/deals";
 import { readStoreLocation } from "../anf/monitor";
 import { readSettings } from "../settings";
-import type { AnfCollection, AnfConfig, AnfDealHunt, AnfSku, AnfStoreWatch, AnfWatch } from "../anf/types";
+import type { AnfCollection, AnfColorway, AnfConfig, AnfDealHunt, AnfSku, AnfStoreWatch, AnfWatch } from "../anf/types";
 import type { MonitorConfig } from "../types";
 import { huntKey, type Ctx } from "./ids";
 
@@ -275,64 +275,115 @@ export function knownItem(id: string): Resolved | null {
 }
 
 // "p:<collectionId>:<productId>" (picked from autocomplete), an A&F product link, or a name.
+// A&F item numbers: the store item # printed on tags / the product page ("122-488-01744-220"),
+// the web item # or the KIC ("122-6738-01744-220"). Compared digits-only.
+const ITEM_NO = /\b(?:KIC_)?(\d{3}-\d{3,5}-\d{4,5}-\d{3})\b/i;
+const digits = (x: string | null | undefined) => String(x ?? "").replace(/^.*\//, "").replace(/\D/g, "");
+
+export function colorwayHasNumber(cw: Pick<AnfColorway, "kicId" | "storeItemNumber" | "webItemNumber">, num: string): boolean {
+  const n = digits(num);
+  return !!n && [cw.kicId, cw.storeItemNumber, cw.webItemNumber].some((x) => digits(x) === n);
+}
+
+// More than one item could be meant: the command shows these as a pick-list.
+export class PickError extends Error {
+  constructor(message: string, readonly options: Array<{ label: string; description: string; value: string }>) {
+    super(message);
+  }
+}
+
+// Search results' product groups, read live (≤ 2 requests): every colorway in them, even ones
+// A&F's search leaves out (sold-out colors, "A&F Archive" items).
+async function exploreGroups(terms: string[], ref: string, maxGroups = 16): Promise<AnfCollection[]> {
+  const listings: DealListing[] = [];
+  for (const t of [...new Set(terms.filter((x) => x.trim().length >= 3))]) {
+    for (const l of await liveSearch(t, "newest")) if (!listings.some((x) => x.collectionId === l.collectionId)) listings.push(l);
+  }
+  const groups = listings
+    .filter((l) => !l.kids)
+    .sort((a, b) => terms.reduce((m, t) => Math.max(m, scoreName(t, b.name)), 0) - terms.reduce((m, t) => Math.max(m, scoreName(t, a.name)), 0))
+    .filter((l) => terms.some((t) => scoreName(t, l.name) >= 0.5))
+    .slice(0, maxGroups);
+  const out: AnfCollection[] = [];
+  for (let i = 0; i < groups.length; i += 8) {
+    const chunk = groups.slice(i, i + 8);
+    out.push(...(await liveBatch(chunk.map((l) => ({ collectionId: l.collectionId, productId: l.productId })), chunk[0].pdpUrl || ref)).values());
+  }
+  return out;
+}
+
+const resolvedOf = (col: AnfCollection, cw: AnfColorway): Resolved => ({ collectionId: col.collectionId, productId: cw.productId, name: cw.name, pdpUrl: cw.pdpUrl });
+
+// "p:<collectionId>:<productId>" (picked from autocomplete), an A&F product link, a name, an
+// item number — or a link/name WITH an item number ("<link> 122-488-01744-220").
 export async function resolveItem(input: string): Promise<Resolved> {
   const s = input.trim();
   const picked = /^p:(\d+):(\d+)$/.exec(s);
   if (picked) {
     const { col } = await liveCollection(picked[1], picked[2]);
     const cw = col.colorways.find((c) => c.productId === picked[2]);
-    return { collectionId: picked[1], productId: picked[2], name: cw?.name ?? "item", pdpUrl: cw?.pdpUrl ?? `${ANF_ORIGIN}/shop/us` };
+    return { collectionId: col.collectionId, productId: picked[2], name: cw?.name ?? "item", pdpUrl: cw?.pdpUrl ?? `${ANF_ORIGIN}/shop/us` };
   }
   const watch = anfConfig().watches.find((w) => w.name.toLowerCase() === s.toLowerCase() && w.collectionId);
   if (watch) return { collectionId: watch.collectionId!, productId: watch.productId, name: watch.name, pdpUrl: watch.pdpUrl };
 
-  const url = /^https?:\/\/(www\.)?abercrombie\.com\/shop\/[^\s]*\/p\/([a-z0-9-]+?)-(\d{6,})/i.exec(s);
-  const term = url ? url[2].replace(/-/g, " ") : s;
-  if (term.length < 2) throw new Error("type at least 2 letters of the item's name, or paste its A&F link");
-  if (url) {
-    const known = knownItem(url[3]);
-    if (known) return known;
+  const num = ITEM_NO.exec(s)?.[1] ?? null;
+  const url = /(?:https?:\/\/)?(www\.)?abercrombie\.com\/shop\/[^\s]*\/p\/([a-z0-9-]+?)-(\d{6,})/i.exec(s);
+  const id = url?.[3] ?? null;
+  const text = s.replace(url?.[0] ?? "\u0000", " ").replace(/\S*\?\S*/g, " ").replace(ITEM_NO, " ").replace(/\s+/g, " ").trim();
+  const term = url ? url[2].replace(/-/g, " ") : text;
+  if (id) {
+    const known = knownItem(id);
+    if (known && !num) return known;
   }
+  if (term.length < 2) {
+    throw new Error(num ? "A&F's search can't look up item numbers on their own — add the item's link or name with it, e.g. `heritage logo crew 122-488-01744-220`" : "type at least 2 letters of the item's name, or paste its A&F link");
+  }
+
   const results = await liveSearch(term, "newest");
+  if (!url && !num) {
+    const best = [...results].sort((a, b) => scoreName(s, b.name) - scoreName(s, a.name))[0];
+    if (!best || scoreName(s, best.name) < 0.5) throw new Error(`nothing on A&F matches "${s}" — try fewer words, or paste the link`);
+    return { collectionId: best.collectionId, productId: best.productId, name: best.name, pdpUrl: best.pdpUrl };
+  }
+  const exact = id ? results.find((l) => l.productId === id) : undefined;
+  if (exact && !num) return { collectionId: exact.collectionId, productId: exact.productId, name: exact.name, pdpUrl: exact.pdpUrl };
+
+  // Look inside the related product groups for the link's colorway or the item number.
+  const words = term.split(" ");
+  const groups = await exploreGroups([term, words.slice(0, 3).join(" "), words.slice(0, 2).join(" ")], url?.[0] ?? `${ANF_ORIGIN}/shop/us`);
+  for (const col of groups) {
+    const cw = col.colorways.find((c) => (num ? colorwayHasNumber(c, num) : c.productId === id));
+    if (cw) return resolvedOf(col, cw);
+  }
+  // The product page itself (A&F often refuses it to servers — that never pauses anything).
   if (url) {
-    const id = url[3];
-    const exact = results.find((l) => l.productId === id);
-    if (exact) return { collectionId: exact.collectionId, productId: id, name: exact.name, pdpUrl: exact.pdpUrl };
-    // The link's colorway may not be the one search shows: look inside the matching collections.
-    const sameName = results.filter((l) => scoreName(term, l.name) >= 0.99).slice(0, 8);
-    if (sameName.length) {
-      const cols = await liveBatch(sameName.map((l) => ({ collectionId: l.collectionId, productId: l.productId })), sameName[0].pdpUrl);
-      for (const col of cols.values()) {
-        const cw = col.colorways.find((c) => c.productId === id);
-        if (cw) return { collectionId: col.collectionId, productId: id, name: cw.name, pdpUrl: cw.pdpUrl };
-      }
-    }
-    // A shorter search (first words of the name) sometimes lists a colorway the full name doesn't.
-    const short = term.split(" ").slice(0, 3).join(" ");
-    if (short !== term) {
-      const more = (await liveSearch(short, "newest")).filter((l) => !results.some((r) => r.collectionId === l.collectionId) && scoreName(term, l.name) >= 0.99).slice(0, 8);
-      const hit = more.find((l) => l.productId === id);
-      if (hit) return { collectionId: hit.collectionId, productId: id, name: hit.name, pdpUrl: hit.pdpUrl };
-      if (more.length) {
-        const cols = await liveBatch(more.map((l) => ({ collectionId: l.collectionId, productId: l.productId })), more[0].pdpUrl);
-        for (const col of cols.values()) {
-          const cw = col.colorways.find((c) => c.productId === id);
-          if (cw) return { collectionId: col.collectionId, productId: id, name: cw.name, pdpUrl: cw.pdpUrl };
-        }
-      }
-    }
-    // Last resort: the product page itself (often refused to servers — never pauses anything).
     try {
-      const page = await queued((c) => c.getPage(s.split("#")[0]), { page: true });
+      const page = await queued((c) => c.getPage(url[0]), { page: true });
       const col = parsePdp(page.html);
-      const cw = col.colorways.find((c) => c.productId === id) ?? col.colorways.find((c) => c.productId === col.pageProductId) ?? col.colorways[0];
-      if (cw && col.collectionId) return { collectionId: col.collectionId, productId: cw.productId, name: cw.name, pdpUrl: cw.pdpUrl };
+      const cw = (num ? col.colorways.find((c) => colorwayHasNumber(c, num)) : undefined) ?? col.colorways.find((c) => c.productId === id) ?? col.colorways.find((c) => c.productId === col.pageProductId);
+      if (cw && col.collectionId) return resolvedOf(col, cw);
     } catch (err) {
       if (err instanceof BusyError) throw err;
     }
-    throw new Error("couldn't find that link's item — A&F's search doesn't list it (usually it's sold out in every color) and A&F won't open its page for the server. Try the item's name, or a link to a color that's in stock.");
   }
-  const best = [...results].sort((a, b) => scoreName(s, b.name) - scoreName(s, a.name))[0];
-  if (!best || scoreName(s, best.name) < 0.5) throw new Error(`nothing on A&F matches "${s}" — try fewer words, or paste the link`);
-  return { collectionId: best.collectionId, productId: best.productId, name: best.name, pdpUrl: best.pdpUrl };
+  // Not found exactly: offer the closest colorways (discontinued links land on related items).
+  const options = groups
+    .flatMap((col) => col.colorways.map((cw) => ({ col, cw, score: scoreName(term, cw.name) })))
+    .filter((x) => colHasSkus(x.col, x.cw.productId))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 25)
+    .map(({ col, cw }) => {
+      const own = col.skus.filter((k) => k.productId === cw.productId);
+      const inStock = own.filter((k) => k.available).length;
+      return { label: `${cw.name} — ${cw.color || "?"}`.slice(0, 100), description: `${inStock ? `${inStock} of ${own.length} sizes in stock` : "sold out"} · #${digits(cw.storeItemNumber) ? cw.storeItemNumber : cw.kicId.replace(/^KIC_/, "")}`.slice(0, 100), value: `p:${col.collectionId}:${cw.productId}` };
+    });
+  if (options.length) {
+    throw new PickError(num ? `Couldn't match item #${num} exactly — is it one of these?` : "That link's item isn't sold anymore, or A&F's search hides it — these are the closest. Pick one:", options);
+  }
+  throw new Error(num ? `couldn't find item #${num} — add the item's name or link with it` : "couldn't find that link's item — try the item's name, or add its item # (on the product page) after the link");
+}
+
+function colHasSkus(col: AnfCollection, productId: string): boolean {
+  return col.skus.some((k) => k.productId === productId);
 }

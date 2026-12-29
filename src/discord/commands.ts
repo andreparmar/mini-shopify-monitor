@@ -14,7 +14,7 @@ import { APPLY_NOTE, bagMessage, bestDeals, deleteWatch, labelsFor, load, refres
 import { labelsForChannel, activeHooks, hookUrl } from "./hooks";
 import { alertButtons, button, decodeId, encodeId, row, type ItemRef } from "./ids";
 import { T, durationText, optionsOf, parseDuration, privately, reply, say, type Done, type Interaction, type Out } from "./interact";
-import { anfConfig, ctxFor, forgetConfigCache, huntForGender, liveBatch, liveCollection, liveSearch, resolveItem, scoreName, watchesFor } from "./live";
+import { anfConfig, ctxFor, forgetConfigCache, huntForGender, liveBatch, liveCollection, liveSearch, PickError, resolveItem, scoreName, watchesFor } from "./live";
 import { recentPosts } from "./posts";
 import { getPrefs, muteProduct, muteWord, pauseHunt, resumeHunt, setPause, setQuiet, unmute } from "./prefs";
 import { COLOR, dealListLines, productEmbed, ts, type DealRow } from "./render";
@@ -23,7 +23,7 @@ import { postDiscord } from "../notifier";
 // ── Definitions ──────────────────────────────────────────────────────────────
 
 const STR = 3, INT = 4, BOOL = 5, NUM = 10, SUB = 1;
-const item = (description = "Item name, A&F link, or pick from the list") => ({ type: STR, name: "item", description, required: true, autocomplete: true });
+const item = (description = "Item name, A&F link (+ item # if you have it), or pick from the list") => ({ type: STR, name: "item", description, required: true, autocomplete: true });
 const huntOpt = (required = true) => ({ type: STR, name: "hunt", description: "Which deal hunt", required, autocomplete: true });
 const dur = (description: string) => ({ type: STR, name: "for", description, required: false });
 
@@ -169,6 +169,21 @@ function startOfDay(tz: string, now = new Date()): number {
 
 const tz = () => anfConfig().report?.timezone ?? "America/New_York";
 
+// A near-miss (discontinued link, item # not exact) → a pick-list instead of an error.
+async function pickable(fn: () => Promise<Done>): Promise<Done> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (!(err instanceof PickError)) throw err;
+    return {
+      message: {
+        content: `🔎 ${err.message}`,
+        components: [{ type: 1, components: [{ type: 3, custom_id: encodeId("pick"), placeholder: "Pick the item (opens it with Watch, Add to bag, Stores…)", options: err.options }] }],
+      },
+    };
+  }
+}
+
 // ── Handlers ─────────────────────────────────────────────────────────────────
 
 export async function onCommand(i: Interaction): Promise<Out> {
@@ -177,15 +192,15 @@ export async function onCommand(i: Interaction): Promise<Out> {
   const s = sub[0];
   switch (name) {
     case "stock":
-      return privately(async () => card(await itemRef(opts.item)));
+      return privately(() => pickable(async () => card(await itemRef(opts.item))));
     case "instore":
-      return privately(async () => {
+      return privately(() => pickable(async () => {
         const ref = await itemRef(opts.item);
         const l = await load(ref);
         if (opts.radius) l.m.stores = { radiusMiles: opts.radius, storeNumbers: [] };
         const st = await storeCheck(l);
         return { message: { embeds: [productEmbed(l.col, ref.productId, { title: `🏬 ${l.name}`, lines: [`-# ${l.m.whose}`, ...st.lines], color: st.any ? COLOR.ok : COLOR.gray })] } };
-      });
+      }));
     case "search":
       return privately(() => search(opts));
     case "watch":
@@ -290,7 +305,7 @@ async function watchCmd(s: string, opts: Record<string, any>, i: Interaction): P
     });
   }
   // add
-  return privately(async () => {
+  return privately(() => pickable(async () => {
     const ref = await itemRef(opts.item);
     const l = await load(ref);
     let sizes = l.m.mine;
@@ -303,7 +318,7 @@ async function watchCmd(s: string, opts: Record<string, any>, i: Interaction): P
     }
     const what = saveWatch(l.col, ref.productId, sizes, { phone: opts.where === "phone", labels: labelsFor(i), target: opts.target, autoCart: opts.auto_cart, stockChanges: opts.stock_pings });
     return { message: { content: `👀 ${what.charAt(0).toUpperCase() + what.slice(1)} — ${opts.where === "phone" ? "phone + Discord" : "Discord"}${opts.target ? `, target ${fmt(opts.target)}` : ""}${opts.auto_cart ? ", auto-cart on" : ""}.\n${APPLY_NOTE}` } };
-  });
+  }));
 }
 
 async function huntCmd(s: string, opts: Record<string, any>): Promise<Out> {
@@ -379,12 +394,12 @@ async function muteCmd(s: string, opts: Record<string, any>): Promise<Out> {
     muteWord(w, ms === null ? null : Date.now() + ms);
     return say(`🚫 Deals with **"${w}"** in the name won't be posted ${durationText(ms)}.`);
   }
-  return privately(async () => {
+  return privately(() => pickable(async () => {
     const r = await resolveItem(opts.item);
     const ms = parseDuration(opts.for, null);
     muteProduct(r.productId, r.name, ms === null ? null : Date.now() + ms);
     return { message: { content: `🙈 Muted **${r.name}** ${durationText(ms)} — no deal posts, stock-change pings or price posts for it. Restock alerts on a watch still come.` } };
-  });
+  }));
 }
 
 function dealsToday(): any {
@@ -549,14 +564,18 @@ async function suggest(field: string, q: string): Promise<Array<{ name: string; 
   };
   for (const w of anfConfig().watches) if (match(w.name)) add(`👀 ${w.name}`, w.collectionId, w.productId);
   for (const { productId, ref } of recentPosts(60)) if (match(ref.name)) add(`🕘 ${ref.name}`, ref.collectionId, productId);
-  if (q.length >= 3 && !/^https?:/i.test(q)) {
+  if (q.length >= 3 && !/abercrombie\.com\//i.test(q)) {
     const live = await Promise.race([liveSearch(q, "newest").catch(() => [] as DealListing[]), new Promise<DealListing[]>((r) => setTimeout(() => r([]), AC_TIMEOUT_MS))]);
     for (const l of live.filter((x) => !x.kids).sort((a, b) => scoreName(q, b.name) - scoreName(q, a.name)).slice(0, 20)) {
       const price = Math.min(...[l.member, l.sale, l.original].filter((x): x is number => x !== null));
       add(`${l.name}${Number.isFinite(price) ? ` — ${fmt(price)}` : ""}${l.department ? ` (${l.department})` : ""}`, l.collectionId, l.productId);
     }
   }
-  if (/^https?:/i.test(q)) out.unshift({ name: "Use this link", value: q.split("?")[0].slice(0, 100) });
+  if (/abercrombie\.com\//i.test(q)) {
+    // Picking this sends the link (+ any item # after it) — kept under Discord's 100 chars.
+    const v = q.replace(/^https?:\/\/(www\.)?/i, "").replace(/\?\S*/, "");
+    if (v.length <= 100) out.unshift({ name: "Use this link", value: v });
+  }
   else if (q.length >= 2 && !out.length) out.push({ name: `Search A&F for "${q}"`, value: q.slice(0, 100) });
   return out;
 }

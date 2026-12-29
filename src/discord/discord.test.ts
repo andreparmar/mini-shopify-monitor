@@ -369,3 +369,12 @@ test("factory reset: template settings, bot looks kept, backup + undo point save
   assert.equal(Object.keys(getPrefs().mutedWords).length, 0);
   assert.throws(() => factoryResetSettings(path.join(TMP, "missing.json")), /template/);
 });
+
+test("item numbers match a colorway's store #, web # or KIC (digits only)", async () => {
+  const { colorwayHasNumber } = await import("./live");
+  const cw = { kicId: "KIC_122-6738-01744-220", storeItemNumber: "122-488-01744-220", webItemNumber: "718683/122-6738-01744-220" };
+  assert.equal(colorwayHasNumber(cw, "122-488-01744-220"), true);
+  assert.equal(colorwayHasNumber(cw, "122-6738-01744-220"), true);
+  assert.equal(colorwayHasNumber(cw, "122-488-01754-478"), false);
+  assert.equal(colorwayHasNumber({ kicId: "", storeItemNumber: null, webItemNumber: null }, "122-488-01744-220"), false);
+});
