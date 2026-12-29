@@ -1,4 +1,5 @@
-# Fly.io image for the monitor (outbound-only worker, no web server).
+# Fly.io image for the monitor. Serves one small web endpoint (:8080) for Discord buttons,
+# cli.py's settings sync and Fly's health check.
 # Debian "slim" base (glibc) so impit's prebuilt linux-x64-gnu binary loads.
 
 FROM node:22-slim AS build
@@ -15,6 +16,9 @@ ENV NODE_ENV=production
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY --from=build /app/dist ./dist
+# Only seeds the live settings on the first boot (they live on the volume: data/config.json).
 COPY config.json ./
+ENV PORT=8080
+EXPOSE 8080
 # Saved stock state lives in /app/data (a Fly volume, see fly.toml) so it survives deploys.
 CMD ["node", "dist/monitor.js"]

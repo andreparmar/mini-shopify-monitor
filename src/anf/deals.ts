@@ -21,9 +21,12 @@ import { sendAnfDealAlert, sendAnfDealStoreAlert, sendAnfPromoAlert, type AnfDea
 import { readStoreLocation } from "./monitor";
 import { searchStoreStock } from "./stores";
 import { backEvent, backExpired, enrollBack, pickDue, type BackInfo, type BackWatch } from "./dealwatch";
+import { lastCheck, registerDealsState } from "./hub";
+import { markPosts } from "../discord/posts";
+import { dealHidden, huntPaused, quietNow } from "../discord/prefs";
 import type { AnfCollection, AnfConfig, AnfDealHunt, AnfSku } from "./types";
 
-const CATALOG_BFF =
+export const CATALOG_BFF =
   "/api/bff/catalog?catalogId=10901&storeId=10051&langId=-1&brand=anf&store=a-us&currency=USD&country=US&urlRoot=/shop/us&storePreview=false&aemContentAuthoring=0";
 const ORIGIN = "https://www.abercrombie.com";
 const ROWS = 90; // the API's page size (bigger asks still return 90)
@@ -304,7 +307,7 @@ export function backInfoOf(l: DealListing, how: string): BackInfo {
 
 // ── Runner ───────────────────────────────────────────────────────────────────
 
-interface HuntState {
+export interface HuntState {
   products: Record<string, DealMemory>;
   initialized: boolean;
   lastFullAt?: number; // start of the last full scan (a product missing from it was sold out)
@@ -318,7 +321,7 @@ interface HuntState {
 export function huntSourcesKey(h: AnfDealHunt): string {
   return JSON.stringify([[...(h.categories ?? [])].sort(), h.search?.trim().toLowerCase() ?? "", [...(h.departments ?? [])].sort()]);
 }
-interface DealsState {
+export interface DealsState {
   hunts: Record<string, HuntState>;
   promos: Record<string, number>; // promo text (lowercase) → last seen
   promosInitialized?: boolean;
@@ -332,6 +335,7 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
   const state = loadState<DealsState>(STATE_NAME);
   state.hunts ??= {};
   state.promos ??= {};
+  registerDealsState(() => state);
   const range = config.dealIntervalRangeMinutes ?? DEFAULT_RANGE_MIN;
   const pacer = new Pacer(range[0] * 60, range[1] * 60);
   const fastDesc = config.dealFastLaneMinutes === false ? "" : `, cheapest + newest items every ${(config.dealFastLaneMinutes || DEFAULT_FAST_MIN).join("–")} min`;
@@ -505,10 +509,20 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
       wave
     );
     let sent = 0;
+    const quiet = quietNow();
     for (const it of toSend) {
+      // Muted from Discord (🙈 Not for me / /mute): counted as told, so it never re-posts.
+      const hidden = dealHidden(it.productId, it.name);
+      if (hidden) {
+        hs.products[it.productId].alerted = it.price;
+        console.log(`[anf][deals] ${it.name}: not posted (${hidden})`);
+        continue;
+      }
+      // Quiet hours: posts still go, without waking anyone (a possible price error can still ping).
+      if (quiet && it.everyone && !(quiet.keepPriceErrors && it.kind === "PRICE ERROR")) it.everyone = null;
       if (sent > 0) await sleep(SEND_GAP_MS);
       try {
-        await sendAnfDealAlert(hunt.name, it, !hs.initialized, discordOpts(hunt));
+        await sendAnfDealAlert(hunt.name, it, !hs.initialized, discordOpts(hunt), it.productId);
         const m = hs.products[it.productId];
         m.alerted = it.price;
         const src = confirmed.find((x) => x.c.listing.productId === it.productId)!.c;
@@ -569,12 +583,19 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
         const member = Math.min(...skus.map((s) => money(s.memberPrice) ?? Infinity));
         const price = skus.length ? Math.min(livePriceOf(skus, b.info.bagPct, b.price), member) : b.price;
         if (skus.length && price > b.price * 1.03) {
+          if (b.posted) markPosts(w.id, { type: "priceup", price: fmt(price) });
           delete w.mem.back; // back in stock, but no longer at the deal price
           continue;
         }
         const ev = backEvent(b, skus.length > 0, now);
         b.had = skus.length > 0;
+        if (ev === "soldout") markPosts(w.id, { type: "soldout" });
+        if (ev === "back" && dealHidden(w.id, b.info.name)) {
+          delete w.mem.back; // you said "not for me"
+          continue;
+        }
         if (ev === "back") {
+          markPosts(w.id, { type: "back" });
           const cw = col.colorways.find((x) => x.productId === w.id);
           const pct = percentOff(price, b.info.original);
           const item: AnfDealItem = {
@@ -598,7 +619,7 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
           };
           try {
             if (backs + soldOut > 0) await sleep(SEND_GAP_MS);
-            await sendAnfDealAlert(hunt.name, item, false, discordOpts(hunt));
+            await sendAnfDealAlert(hunt.name, item, false, discordOpts(hunt), w.id);
             b.lastAlert = now;
             b.posted = true;
             b.until = Math.max(b.until, now + 7 * 24 * 60 * 60_000);
@@ -664,7 +685,8 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
         pct: percentOff(b.price, b.info.original),
       },
       rows,
-      discordOpts(hunt)
+      discordOpts(hunt),
+      productId
     );
     journal({ t: Date.now(), k: "alert", kind: "IN STORE", name: b.info.name, sizes: rows.map((r) => `${r.store.name} ${r.size} ×${r.qty}`) });
   };
@@ -673,10 +695,12 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
     let firstHunt = true;
     for (const hunt of hunts) {
       if (health.paused(hunt.name)) continue;
+      if (huntPaused(hunt.name)) continue; // paused from Discord (/hunt pause, /pause deals)
       try {
         await scanHunt(hunt, firstHunt, fast);
         await recheckBack(hunt);
         await health.ok(hunt.name);
+        lastCheck[`deals:${hunt.name}`] = Date.now();
       } catch (err) {
         await health.failed(hunt.name, err, client, `deal hunt "${hunt.name}"`);
         if (err instanceof AnfBlockedError) break; // a block: stop this round, back off

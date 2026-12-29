@@ -93,6 +93,9 @@ export interface AnfWatch {
   // Ping (priority 3, not the loud restock alert) whenever ANY size's unit count changes,
   // e.g. "M Regular 12 → 11". Default on; set false to only hear about restocks.
   stockChanges?: boolean;
+  // Phone (ntfy) alerts for this watch. Default on; false = Discord only (e.g. a watch added
+  // from a deal post with "Watch → price + restock in Discord").
+  phone?: boolean;
   // Discord message when the price falls to or under this (and on any markdown of this item).
   targetPrice?: number;
   // Also search A&F for this item by name, to catch it if it's re-listed as a NEW product

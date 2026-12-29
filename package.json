@@ -9,7 +9,7 @@
     "dev": "ts-node src/monitor.ts",
     "test-alert": "ts-node src/test-alert.ts",
     "status": "ts-node src/status.ts",
-    "test": "tsc && node --test dist/cartLinks.test.js dist/anf/anf.test.js",
+    "test": "tsc && node --test dist/cartLinks.test.js dist/anf/anf.test.js dist/discord/discord.test.js",
     "anf-lookup": "ts-node --transpile-only src/anf/lookup.ts",
     "anf-cachecheck": "ts-node --transpile-only src/anf/cachecheck.ts",
     "anf-stores": "ts-node --transpile-only src/anf/storecheck.ts",

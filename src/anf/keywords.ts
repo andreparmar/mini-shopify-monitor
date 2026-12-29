@@ -96,6 +96,7 @@ export function watchForListing(parent: AnfWatch, listing: SearchListing, col: A
     ...(parent.stores ? { stores: parent.stores } : {}), // same stores as the watch that found it
     autoCart,
     ...(parent.stockChanges === false ? { stockChanges: false } : {}),
+    ...(parent.phone === false ? { phone: false } : {}),
     foundBy: parent.name,
   };
   return { watch, skus };

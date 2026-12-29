@@ -1,18 +1,21 @@
 """The server (Fly.io): deploy, live logs, the monitor report, status, restart.
 
-Deploy = push to GitHub master → GitHub Actions runs the tests → deploys to Fly."""
+Deploy = push committed code to GitHub master → GitHub Actions runs the tests → deploys to Fly.
+Settings are NOT deployed: they live on the server and save there directly (see store.py)."""
 import json
 import re
 import subprocess
 
 from . import ui
-from .store import CONFIG_PATH, REPO_ROOT, fly, fly_app, fly_machine, fly_secret_names, git, read_env_file, sync_env_to_server
+from .store import CONFIG_PATH, REPO_ROOT, ensure_admin_token, fly, fly_app, fly_machine, fly_secret_names, git, push_pending_settings, read_env_file, settings_pending, sync_env_to_server
 
-PUSH_IGNORED = {"config.json", ".DS_Store", ".env"}
+PUSH_IGNORED = {"config.json", ".DS_Store", ".env", ".config-unsent"}
 
 def needed_secrets(config, env):
     """Every Fly secret the current config needs to work fully."""
-    needed = {"NTFY_TOPIC"}
+    needed = {"NTFY_TOPIC", "MONITOR_ADMIN_TOKEN"}
+    if env.get("DISCORD_BOT_TOKEN"):
+        needed.add("DISCORD_BOT_TOKEN")
     anf = config.get("anf", {})
     for w in anf.get("watches", []):
         needed.update(f"DISCORD_WEBHOOK_{l}" for l in w.get("discord", []))
@@ -127,7 +130,12 @@ def push_preflight():
     return True, notes
 
 def deploy():
-    ui.title("Deploy", "GitHub → tests → Fly. Only config.json and already-committed code go out.")
+    ui.title("Deploy", "Committed code → GitHub → tests → Fly. (Settings save to the server directly.)")
+    if settings_pending():
+        if push_pending_settings():
+            ui.ok("Unsent settings are on the server now")
+        else:
+            ui.warn("Your unsent settings are still only on this Mac.")
     ok, notes = push_preflight()
     if not ok:
         return
@@ -253,6 +261,8 @@ def server_screen():
         else:
             ui.warn("Couldn't reach Fly — run `fly auth login` (prefix with ! in Claude Code).")
         action = ui.menu("Do:", [
+            *([("🔑 Set up settings sync (edit the server's settings from here + Discord)", "sync")] if not read_env_file().get("MONITOR_ADMIN_TOKEN") else []),
+            *([("⬆️  Send this Mac's unsent settings to the server", "push")] if settings_pending() else []),
             ("📜 Live logs — alerts only", "alerts"), ("📜 Live logs — restock checks", "restock"), ("📜 Live logs — deals + account", "deals"),
             ("📜 Live logs — everything", "all"), ("📊 What happened? (monitor report)", "report"), ("🔄 Restart the monitor", "restart"),
         ])
@@ -264,3 +274,7 @@ def server_screen():
             report()
         elif action == "restart":
             restart()
+        elif action == "sync":
+            ensure_admin_token()
+        elif action == "push":
+            push_pending_settings()

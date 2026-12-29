@@ -1,9 +1,10 @@
 import { loadState, saveState } from "./state";
 import { HTTP_TIMEOUT_MS, sendRestockAlert } from "./notifier";
-import { loadConfig } from "./config";
+import { liveConfigPath, loadConfig } from "./config";
 import { runAnf } from "./anf/monitor";
 import { runAnfDeals } from "./anf/deals";
 import { loadCheckoutDetailsFromEnv, resolveCartLinksConfig } from "./cartLinks";
+import { startDiscordBot } from "./discord/bot";
 import type {
   CheckoutDetails,
   MonitorConfig,
@@ -250,7 +251,14 @@ async function main() {
   const config = loadConfig();
   const checkoutDetails = loadCheckoutDetailsFromEnv();
   const anfWatches = config.anf?.watches.length ?? 0;
-  console.log(`[INIT] Loaded ${config.stores.length} store(s) and ${anfWatches} A&F watch(es) from config.json`);
+  console.log(`[INIT] Loaded ${config.stores.length} store(s) and ${anfWatches} A&F watch(es) from ${liveConfigPath().replace(process.cwd() + "/", "")}`);
+
+  // The Discord bot (buttons + commands) and the web server. Never holds the monitor up for
+  // long, and never stops it: anything that fails there leaves alerts as they were.
+  await Promise.race([
+    startDiscordBot(config).catch((err) => console.error("[discord] bot setup crashed — alerts continue without buttons:", err)),
+    new Promise((r) => setTimeout(r, 20_000)),
+  ]);
 
   // Run all loops in parallel — each manages its own interval
   await Promise.all([

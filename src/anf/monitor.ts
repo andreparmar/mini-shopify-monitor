@@ -13,6 +13,10 @@ import { couponAdvice } from "./coupons";
 import { matchesKeywords, searchListings, watchForListing, type SearchListing } from "./keywords";
 import { searchStoreStock, type AnfStoreStock } from "./stores";
 import { AnfAccount, AnfLoginRejectedError, decodeSession, readAccountCredentials, readAccountSession, RESYNC_HINT, type AnfSavedSession } from "./account";
+import { lastCheck, latestWatchData, registerAccount, sharedAccount } from "./hub";
+import { markPosts } from "../discord/posts";
+import { alertButtons } from "../discord/ids";
+import { productMuted } from "../discord/prefs";
 import type { AnfCartOutcome, AnfCartResult, AnfCollection, AnfColorway, AnfConfig, AnfSku, AnfStateMap, AnfWatch } from "./types";
 
 const STATE_NAME = "anf";
@@ -526,6 +530,7 @@ function startSnapshotReports(
       ...(config.discordAvatarUrl ? { avatar_url: config.discordAvatarUrl } : {}),
       allowed_mentions: { parse: [] },
       ...embed,
+      components: alertButtons("report"),
     };
     let delivered = 0;
     let gone = 0;
@@ -710,19 +715,12 @@ export async function runAnf(config: AnfConfig): Promise<void> {
   for (const w of config.watches) console.log(`[anf]   • ${describeWatch(w)}`);
 
   const acct = await startAccount(config);
+  registerAccount(acct.account);
   void verifyDiscordWebhooks(config);
   if (config.accountAlerts?.discord.length) {
-    // Same account object as auto-cart (one cookie jar per session — two copies of one
-    // session could step on each other's cookies). Without auto-cart, a read-only one.
-    let account = acct.account;
-    if (!account) {
-      const raw = readAccountSession();
-      try {
-        if (raw) account = new AnfAccount(null, decodeSession(raw));
-      } catch (err) {
-        console.error(`[anf][account-watch] saved session unreadable: ${(err as Error).message}`);
-      }
-    }
+    // Same account object as auto-cart and the Discord bot (one cookie jar per session — two
+    // copies of one session could step on each other's cookies).
+    const account = acct.account ?? sharedAccount().account;
     if (account) void runAccountWatch(config, account).catch((err) => console.error("[anf][ERROR] account watch crashed:", err));
     else console.error("[anf][account-watch] OFF — no A&F session on the server (cli.py → A&F account → Sign in on this Mac → send to Fly)");
   }
@@ -892,6 +890,8 @@ export async function runAnf(config: AnfConfig): Promise<void> {
       void heartbeat();
       stats.onlineSource(cacheNote.startsWith(" (api"));
       latest.set(url, collection);
+      latestWatchData.set(url, { col: collection, at: Date.now() });
+      lastCheck.online = Date.now();
       {
         const s: Record<string, [number, string]> = {};
         for (const sku of collection.skus) if (watches.some((w) => watchCovers(sku, w))) s[sku.shortSku] = [sku.inventory, sku.inventoryStatus];
@@ -950,7 +950,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
           }
           try {
             await sendAnfRestockAlert(
-              ev.colorway, ev.newlyAvailable, ev.firstSighting ? "IN STOCK" : "RESTOCK", "", stores, discordFor(config, watch, collection), cart
+              ev.colorway, ev.newlyAvailable, ev.firstSighting ? "IN STOCK" : "RESTOCK", "", stores, discordFor(config, watch, collection), cart, watch.phone !== false
             );
             journal({
               t: Date.now(), k: "alert", kind: ev.firstSighting ? "IN STOCK" : "RESTOCK", name: watch.name,
@@ -962,6 +962,9 @@ export async function runAnf(config: AnfConfig): Promise<void> {
             console.error(`[anf][ERROR] restock alert failed for ${watch.name}:`, err);
           }
         }
+
+        // Every watched size just sold out → the restock posts say so (with how long it lasted).
+        if (ev.matching.some((s) => state[s.shortSku]?.available) && !ev.matching.some((s) => s.available)) markPosts(watch.productId, { type: "soldout" });
 
         for (const sku of ev.matching) {
           // If the alert didn't go out, leave newly-available SKUs marked unavailable so
@@ -982,10 +985,10 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         const now = Object.fromEntries(own.map((s) => [s.shortSku, s.inventory]));
         const before = levels[pid];
         const changes = stockChanges(before, own).filter((c) => !restockSkus.has(c.sku.shortSku));
-        if (changes.length && watches.some((w) => w.productId === pid && w.stockChanges !== false)) {
+        if (changes.length && watches.some((w) => w.productId === pid && w.stockChanges !== false) && !productMuted(pid)) {
           const colorway = collection.colorways.find((c) => c.productId === pid) ?? colorwayFromWatch(owner);
           try {
-            await sendAnfStockChangeAlert(colorway, changes, own, discordFor(config, owner, collection));
+            await sendAnfStockChangeAlert(colorway, changes, own, discordFor(config, owner, collection), owner.phone !== false);
             journal({ t: Date.now(), k: "alert", kind: "STOCK CHANGE", name: owner.name, sizes: changes.map(describeStockChange) });
           } catch (err) {
             console.error(`[anf][ERROR] stock-change ping failed for ${owner.name} — retrying next check:`, err);
@@ -1015,6 +1018,8 @@ export async function runAnf(config: AnfConfig): Promise<void> {
           const inStock = mine.filter((x) => x.available);
           if (!d?.labels.length) {
             console.warn(`[anf][price] ${owner.name} ${ev.kind} ${prev ?? "?"} → ${price} — no Discord on this watch, not sent`);
+          } else if (productMuted(pid)) {
+            console.log(`[anf][price] ${owner.name} ${ev.kind} ${prev ?? "?"} → ${price} — muted from Discord, not sent`);
           } else {
             try {
               await sendAnfDealAlert(`your watch`, {
@@ -1024,7 +1029,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
                 was: ev.was, lowest: false,
                 sizes: inStock.length ? inStock.map((x) => `${x.length ? `${x.size} ${x.length}` : x.size} ×${x.inventory}`) : [`your size${mine.length > 1 ? "s" : ""}: sold out`],
                 coupon: couponAdvice(price),
-              }, false, d);
+              }, false, d, pid);
               journal({ t: Date.now(), k: "alert", kind: ev.kind, name: owner.name, sizes: [`${dollarText(price)}${ev.was !== null ? ` (was ${dollarText(ev.was)})` : ""}`] });
             } catch (err) {
               console.error(`[anf][ERROR] price alert failed for ${owner.name} — retrying next check:`, (err as Error).message);
@@ -1125,6 +1130,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         continue;
       }
       await storeHealth.ok(group);
+      lastCheck.store = Date.now();
       const missingStores = await checkPickedStores(watches, results);
       let storeUnits = 0;
 
@@ -1136,7 +1142,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         let alerted = true;
         if (ev.newlyInStore.length > 0) {
           try {
-            await sendAnfRestockAlert(colorway, ev.newlyInStore, "IN STORE", "", ev.watched, discordFor(config, w, latest.get(w.pdpUrl)));
+            await sendAnfRestockAlert(colorway, ev.newlyInStore, "IN STORE", "", ev.watched, discordFor(config, w, latest.get(w.pdpUrl)), undefined, w.phone !== false);
             journal({ t: Date.now(), k: "alert", kind: "IN STORE", name: w.name, sizes: ev.newlyInStore.map((s) => `${s.label} (${s.shortSku})`) });
           } catch (err) {
             alerted = false;
@@ -1220,7 +1226,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
           const avail = skus.filter((x) => x.available);
           if (watch.autoCart && avail.length) cart = await autoCart(acct.account, acct.reason(), avail, watch.pdpUrl);
           try {
-            await sendAnfRestockAlert(cw, shown, "NEW LISTING", "", undefined, discordFor(config, watch, col), cart);
+            await sendAnfRestockAlert(cw, shown, "NEW LISTING", "", undefined, discordFor(config, watch, col), cart, parent.phone !== false);
           } catch (err) {
             console.error(`[anf][ERROR] new-listing alert failed for ${l.name}:`, err);
             continue; // not marked seen → the next search retries the alert

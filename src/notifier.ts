@@ -5,6 +5,10 @@ import { telLink, type AnfStoreStock } from "./anf/stores";
 import { stats } from "./anf/stats";
 import { couponAdvice } from "./anf/coupons";
 import type { AccountEvent } from "./anf/accountwatch";
+import { appHookFor } from "./discord/hooks";
+import { alertButtons, huntKey, type AlertButtons, type ItemRef, type Row } from "./discord/ids";
+import { registerPost } from "./discord/posts";
+import { phonePaused } from "./discord/prefs";
 
 const NTFY_TOPIC = process.env.NTFY_TOPIC!;
 // A&F alerts + A&F health warnings can go to their own topic (set NTFY_TOPIC_ANF in .env /
@@ -456,7 +460,12 @@ export class DiscordWebhookGoneError extends Error {}
 
 // Posts to a Discord webhook: waits out 429s (retry_after), retries network blips and 5xx,
 // and gives up at once on a permanent 4xx (deleted webhook, bad payload).
-export async function postDiscord(webhookUrl: string, payload: unknown): Promise<void> {
+export interface DiscordPosted {
+  id: string;
+  channelId: string;
+}
+
+export async function postDiscord(webhookUrl: string, payload: unknown): Promise<DiscordPosted | null> {
   const url = `${webhookUrl}${webhookUrl.includes("?") ? "&" : "?"}wait=true`;
   let lastErr: unknown;
   for (let attempt = 0; attempt < 4; attempt++) {
@@ -468,7 +477,14 @@ export async function postDiscord(webhookUrl: string, payload: unknown): Promise
       await sleep(1500 * (attempt + 1));
       continue;
     }
-    if (res.ok) return;
+    if (res.ok) {
+      try {
+        const m = (await res.json()) as { id?: string; channel_id?: string };
+        return m?.id ? { id: String(m.id), channelId: String(m.channel_id ?? "") } : null;
+      } catch {
+        return null;
+      }
+    }
     const text = (await res.text().catch(() => "")).slice(0, 300);
     if (res.status === 429) {
       let retryAfter = 1;
@@ -503,16 +519,36 @@ export async function checkDiscordWebhook(webhookUrl: string): Promise<{ ok: tru
   }
 }
 
+// The bot's own webhook in that channel when the bot is running (so alerts carry buttons),
+// else your original webhook. Same channel, same name and avatar either way.
 export function discordWebhookFor(label: string, env = process.env): string | undefined {
-  return env[`DISCORD_WEBHOOK_${label}`];
+  const original = env[`DISCORD_WEBHOOK_${label}`];
+  if (!original) return undefined;
+  return (env === process.env ? appHookFor(label) : undefined) ?? original;
 }
+
+// Sends one payload (+ buttons) to one label, and remembers the post so it can update itself.
+type Track = { productId: string; collectionId?: string; kind: string; name: string; buttons?: Row[] };
+async function postAndTrack(hook: string, payload: Record<string, unknown>, track?: Track): Promise<void> {
+  const body = track?.buttons?.length ? { ...payload, components: track.buttons } : payload;
+  const posted = await postDiscord(hook, body);
+  if (posted && track?.productId) {
+    registerPost(track.productId, { hook, messageId: posted.id, channelId: posted.channelId, kind: track.kind, at: Date.now(), name: track.name, ...(track.collectionId ? { collectionId: track.collectionId } : {}) });
+  }
+}
+
+const refOf = (c: { collectionId?: string; productId?: string }, ctx: ItemRef["ctx"]): ItemRef | undefined =>
+  c.collectionId && c.productId ? { collectionId: c.collectionId, productId: c.productId, ctx } : undefined;
 
 const goneWebhookWarned = new Set<string>();
 
 async function sendAnfDiscord(
   colorway: AnfColorway, skus: AnfSku[], kind: AnfAlertKind, stores: AnfStoreStock[] | undefined, d: AnfDiscordOptions, titlePrefix = ""
-): Promise<void> {
+): Promise<number> {
   const payload = buildAnfDiscordPayload(colorway, skus, kind, stores, d, new Date(), titlePrefix);
+  const ref = refOf({ collectionId: colorway.collectionId, productId: colorway.productId }, "w");
+  const buttons = ref ? alertButtons(kind === "IN STORE" ? "instore" : "restock", ref) : undefined;
+  let delivered = 0;
   // Every channel at once — one slow webhook never delays another.
   await Promise.all(
     d.labels.map(async (label) => {
@@ -525,7 +561,8 @@ async function sendAnfDiscord(
         return;
       }
       try {
-        await postDiscord(hook, payload);
+        await postAndTrack(hook, payload, { productId: colorway.productId, collectionId: colorway.collectionId, kind, name: colorway.name, buttons });
+        delivered++;
         console.log(`[anf][DISCORD SENT] ${label} — ${colorway.name}`);
       } catch (err) {
         // Discord is a secondary channel: log, never block or undo the ntfy alert.
@@ -537,6 +574,14 @@ async function sendAnfDiscord(
       }
     })
   );
+  return delivered;
+}
+
+// Whether a watch's alerts go to the phone: on unless the watch is Discord-only, or you
+// paused phone pings from Discord (/pause phone) — then they still post to Discord.
+function phoneFor(discord: AnfDiscordOptions | undefined, phone: boolean): boolean {
+  if (!phone) return false;
+  return !(phonePaused() && discord?.labels.length);
 }
 
 export async function sendAnfRestockAlert(
@@ -546,14 +591,25 @@ export async function sendAnfRestockAlert(
   titlePrefix = "",
   stores?: AnfStoreStock[],
   discord?: AnfDiscordOptions,
-  cart?: AnfCartResult // ntfy only — your bag is personal; Discord channels may be shared
+  cart?: AnfCartResult, // ntfy only — your bag is personal; Discord channels may be shared
+  phone = true // false = Discord only (the watch's "phone" setting)
 ): Promise<void> {
   const msg = buildAnfRestockMessage(colorway, skus, isFirstSighting, titlePrefix, stores, cart);
+  const kind: AnfAlertKind = typeof isFirstSighting === "boolean" ? (isFirstSighting ? "IN STOCK" : "RESTOCK") : isFirstSighting;
+  if (!phoneFor(discord, phone)) {
+    // Discord is the only channel here, so it's sent in line and must land somewhere —
+    // throws otherwise, so the monitor retries on the next check.
+    if (!discord?.labels.length) throw new Error("no channel for this alert (phone off and no Discord)");
+    const ok = await sendAnfDiscord(colorway, skus, kind, stores, discord, cart && anfCartSucceeded(cart) ? "🛍️ In your bag · " : titlePrefix);
+    if (!ok) throw new Error("Discord didn't take the alert");
+    stats.alert(kind);
+    console.log(`[anf][SENT discord-only] ${msg.title} — ${skus.map(anfSizeName).join(", ")}`);
+    return;
+  }
   await publishJson(msg); // primary channel — throws so the monitor retries on the next check
-  stats.alert(typeof isFirstSighting === "boolean" ? (isFirstSighting ? "IN STOCK" : "RESTOCK") : isFirstSighting);
+  stats.alert(kind);
   console.log(`[anf][SENT] ${msg.title} — ${skus.map(anfSizeName).join(", ")}`);
   if (discord?.labels.length) {
-    const kind: AnfAlertKind = typeof isFirstSighting === "boolean" ? (isFirstSighting ? "IN STOCK" : "RESTOCK") : isFirstSighting;
     // In the background: the phone alert is already out, and the next stock check must not
     // wait on Discord (retries can take a while). Errors are logged inside.
     void sendAnfDiscord(colorway, skus, kind, stores, discord, titlePrefix).catch((err) =>
@@ -612,8 +668,15 @@ export function buildAnfStockChangeMessage(colorway: AnfColorway, changes: AnfSt
   };
 }
 
-export async function sendAnfStockChangeAlert(colorway: AnfColorway, changes: AnfStockChange[], allSkus: AnfSku[], discord?: AnfDiscordOptions): Promise<void> {
+export async function sendAnfStockChangeAlert(colorway: AnfColorway, changes: AnfStockChange[], allSkus: AnfSku[], discord?: AnfDiscordOptions, phone = true): Promise<void> {
   const msg = buildAnfStockChangeMessage(colorway, changes, allSkus);
+  if (!phoneFor(discord, phone)) {
+    if (!discord?.labels.length) return; // phone paused and no Discord: a stock-change ping can wait
+    const note = changes.map(describeStockChange).join("\n");
+    if (!(await sendAnfDiscord(colorway, allSkus, "STOCK CHANGE", undefined, { ...discord, allSkus, note }))) throw new Error("Discord didn't take the stock-change ping");
+    stats.alert("STOCK CHANGE");
+    return;
+  }
   await publishJson(msg); // throws → the monitor keeps the old levels and retries next check
   stats.alert("STOCK CHANGE");
   console.log(`[anf][SENT] ${msg.title} — ${changes.map(describeStockChange).join(", ")}`);
@@ -755,7 +818,7 @@ type DealDiscord = { labels: string[]; username?: string; avatarUrl?: string };
 
 // Posts to every label; succeeds if at least one channel got it (throws otherwise, so the
 // deal stays unsent and the next scan retries it).
-async function postDealToDiscord(what: string, payload: unknown, discord: DealDiscord): Promise<void> {
+async function postDealToDiscord(what: string, payload: Record<string, unknown>, discord: DealDiscord, track?: Track): Promise<void> {
   if (!discord.labels.length) throw new Error("this deal hunt has no Discord webhook — add one in cli.py → Deal hunter");
   let ok = 0;
   let lastErr: unknown;
@@ -766,7 +829,7 @@ async function postDealToDiscord(what: string, payload: unknown, discord: DealDi
       continue;
     }
     try {
-      await postDiscord(hook, payload);
+      await postAndTrack(hook, payload, track);
       ok++;
       console.log(`[anf][DISCORD SENT] ${label} — ${what}`);
     } catch (err) {
@@ -777,8 +840,13 @@ async function postDealToDiscord(what: string, payload: unknown, discord: DealDi
   if (ok === 0) throw lastErr ?? new Error("Discord send failed");
 }
 
-export async function sendAnfDealAlert(huntName: string, deal: AnfDealItem, firstScan: boolean, discord: DealDiscord): Promise<void> {
-  await postDealToDiscord(`${deal.kind} ${deal.name} ${dealMoney(deal.price)}`, buildAnfDealDiscordPayload(huntName, deal, discord, firstScan), discord);
+export async function sendAnfDealAlert(huntName: string, deal: AnfDealItem, firstScan: boolean, discord: DealDiscord, productId?: string): Promise<void> {
+  // Hunts get the deal buttons; your own watch's price posts ("your watch") get the watch ones.
+  const fromWatch = huntName === "your watch";
+  const ref = refOf({ collectionId: deal.collectionId, productId }, fromWatch ? "w" : `h${huntKey(huntName)}`);
+  const kind: AlertButtons = fromWatch ? "pricewatch" : deal.kind === "PRICE ERROR" ? "priceerror" : "deal";
+  await postDealToDiscord(`${deal.kind} ${deal.name} ${dealMoney(deal.price)}`, buildAnfDealDiscordPayload(huntName, deal, discord, firstScan), discord,
+    productId ? { productId, collectionId: deal.collectionId, kind: deal.kind, name: deal.name, buttons: ref ? alertButtons(kind, ref) : undefined } : undefined);
   stats.alert("DEAL");
 }
 
@@ -835,8 +903,10 @@ export function buildAnfDealStorePayload(huntName: string, d: AnfDealStoreItem, 
   };
 }
 
-export async function sendAnfDealStoreAlert(huntName: string, d: AnfDealStoreItem, rows: AnfDealStoreRow[], discord: DealDiscord): Promise<void> {
-  await postDealToDiscord(`IN STORE ${d.name}`, buildAnfDealStorePayload(huntName, d, rows, discord), discord);
+export async function sendAnfDealStoreAlert(huntName: string, d: AnfDealStoreItem, rows: AnfDealStoreRow[], discord: DealDiscord, productId?: string): Promise<void> {
+  const ref = refOf({ collectionId: d.collectionId, productId }, `h${huntKey(huntName)}`);
+  await postDealToDiscord(`IN STORE ${d.name}`, buildAnfDealStorePayload(huntName, d, rows, discord), discord,
+    productId ? { productId, collectionId: d.collectionId, kind: "DEAL IN STORE", name: d.name, buttons: ref ? alertButtons("dealstore", ref) : undefined } : undefined);
   stats.alert("DEAL");
 }
 
@@ -858,7 +928,7 @@ export async function sendAnfPromoAlert(text: string, count: number, huntName: s
       footer: { text: "Abercrombie & Fitch Deal Hunter" },
       timestamp: new Date().toISOString(),
     }],
-  }, discord);
+  }, discord, { productId: "", kind: "PROMO", name: text, buttons: alertButtons("promo", { collectionId: "", productId: "", ctx: `h${huntKey(huntName)}` }) });
 }
 
 // ── Account watcher (Discord only): coupons + your bag ───────────────────────
@@ -940,7 +1010,7 @@ export function buildAnfAccountDiscordPayload(ev: AccountEvent, opts: { username
 }
 
 export async function sendAnfAccountAlert(ev: AccountEvent, discord: DealDiscord): Promise<void> {
-  await postDealToDiscord(ev.type, buildAnfAccountDiscordPayload(ev, discord), discord);
+  await postDealToDiscord(ev.type, buildAnfAccountDiscordPayload(ev, discord), discord, { productId: "", kind: ev.type, name: ev.type, buttons: alertButtons("account") });
   stats.alert("ACCOUNT");
 }
 

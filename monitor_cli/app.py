@@ -2,7 +2,7 @@
 
     python3 cli.py                 interactive app
     python3 cli.py status          dashboard, then exit
-    python3 cli.py deploy          deploy config.json / committed code
+    python3 cli.py deploy          deploy committed code (and send any unsent settings)
     python3 cli.py logs [alerts|restock|deals|all]
     python3 cli.py report [hours]
 """
@@ -49,7 +49,11 @@ def header():
                      f"coupons + bag {'on' if anf.get('accountAlerts') else 'off'} · {n_s} Shopify store{'s' if n_s != 1 else ''}", style="dim")
     lines = [dot, counts]
     if undeployed_config():
-        lines.append(ui.Text("▲ You have changes that aren't live yet → Deploy", style="bold yellow"))
+        lines.append(ui.Text("▲ Settings saved on this Mac that the server doesn't have yet → Deploy sends them", style="bold yellow"))
+    else:
+        from .store import server_settings_error
+        if server_settings_error():
+            lines.append(ui.Text(f"▲ Showing this Mac's copy — couldn't read the server's settings ({server_settings_error()})", style="yellow"))
     ui.banner(lines)
 
 
@@ -167,7 +171,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(prog="cli.py", description="A&F + Shopify monitor — settings, deploys and logs.")
     sub = p.add_subparsers(dest="cmd")
     sub.add_parser("status", help="show the dashboard and exit")
-    sub.add_parser("deploy", help="deploy config.json / committed code to the server")
+    sub.add_parser("deploy", help="deploy committed code (and send any unsent settings)")
     lg = sub.add_parser("logs", help="live server logs (Ctrl-C to stop)")
     lg.add_argument("which", nargs="?", default="alerts", choices=["alerts", "restock", "deals", "all"])
     rp = sub.add_parser("report", help="what the monitor did (checks, gaps, alerts)")

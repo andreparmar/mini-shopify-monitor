@@ -12,18 +12,148 @@ CONFIG_PATH = os.path.join(REPO_ROOT, "config.json")
 ENV_PATH = os.path.join(REPO_ROOT, ".env")
 
 
-# ── config.json ───────────────────────────────────────────────────────────────
+# ── Settings: live on the server, mirrored in ./config.json ──────────────────
+#
+# The monitor's live settings are on the Fly volume (the Discord bot edits them there too).
+# load_config() reads the server's copy (and refreshes the local mirror); save_config() sends
+# the change straight to the server, which validates it and restarts ~10 s to apply. The
+# local config.json is a gitignored mirror — it never goes to the public repo.
+# If the server can't be reached, the change is kept here and sent with the next save/Deploy.
 
-def load_config():
+import secrets
+import time
+import urllib.error
+import urllib.request
+
+PENDING_PATH = os.path.join(REPO_ROOT, ".config-unsent")
+_server = {"at": 0.0, "config": None, "rev": None, "error": None}
+_revs = {}  # id(config dict) → the server revision it was loaded from
+CACHE_S = 20
+
+def admin_url():
+    app = fly_app()
+    return f"https://{app}.fly.dev/admin/config" if app else None
+
+def admin_token():
+    return read_env_file().get("MONITOR_ADMIN_TOKEN", "").strip() or None
+
+def _admin(method, body=None, timeout=8):
+    url, token = admin_url(), admin_token()
+    if not url or not token:
+        raise RuntimeError("settings sync isn't set up yet (main menu → Server → Set up settings sync)")
+    req = urllib.request.Request(url, method=method, data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json", "User-Agent": "monitor-cli"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b"{}")
+        except Exception:
+            return e.code, {"error": f"HTTP {e.code}"}
+
+def _write_mirror(config):
+    with open(CONFIG_PATH, "w") as f:
+        json.dump(config, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+
+def settings_pending():
+    return os.path.exists(PENDING_PATH)
+
+def server_settings_error():
+    return _server["error"]
+
+def load_config(fresh=False):
+    """The server's live settings (cached 20 s), else this Mac's copy."""
+    if not settings_pending() and admin_token():
+        if fresh or _server["config"] is None or time.time() - _server["at"] > CACHE_S:
+            try:
+                status, body = _admin("GET")
+                if status == 200 and isinstance(body.get("config"), dict):
+                    _server.update(at=time.time(), config=body["config"], rev=body.get("rev"), error=None)
+                    _write_mirror(body["config"])
+                else:
+                    _server.update(at=time.time(), error=body.get("error") or f"HTTP {status}")
+            except Exception as e:
+                _server.update(at=time.time(), error=str(e)[:200])
+        if _server["config"] is not None and not _server["error"]:
+            config = json.loads(json.dumps(_server["config"]))
+            _revs[id(config)] = _server["rev"]
+            return config
     with open(CONFIG_PATH) as f:
         return json.load(f)
 
 def save_config(config, quiet=False):
-    with open(CONFIG_PATH, "w") as f:
-        json.dump(config, f, indent=2, ensure_ascii=False)
-        f.write("\n")
-    if not quiet:
-        ui.ok("Saved — deploy to put it live (main menu → Deploy)")
+    """Saves to the server (validated there; it restarts ~10 s to apply). Falls back to this Mac."""
+    config.pop("__rev__", None)
+    _write_mirror(config)
+    if not admin_token():
+        open(PENDING_PATH, "w").write("1")
+        if not quiet:
+            ui.warn("Saved on this Mac only — settings sync isn't set up (Server → Set up settings sync).")
+        return False
+    rev = _revs.get(id(config), _server["rev"])
+    try:
+        status, body = _admin("PUT", {"rev": rev, "config": config})
+    except Exception as e:
+        open(PENDING_PATH, "w").write("1")
+        ui.warn(f"Couldn't reach the server ({str(e)[:120]}) — saved on this Mac; it's sent with your next save or Deploy.")
+        return False
+    if status == 200:
+        _server.update(at=time.time(), config=json.loads(json.dumps(config)), rev=body.get("rev"), error=None)
+        _revs[id(config)] = body.get("rev")
+        if os.path.exists(PENDING_PATH):
+            os.remove(PENDING_PATH)
+        if not quiet:
+            ui.ok("Saved on the server — the monitor restarts in ~10 s to apply it")
+        return True
+    if status == 409:
+        _server.update(config=None, at=0)
+        ui.err("Not saved: the settings changed on the server since this screen opened (from Discord?).")
+        ui.hint("Reloaded the latest — make that change again.")
+        load_config(fresh=True)
+        return False
+    if status == 400:
+        ui.err(f"The server refused it (nothing changed there): {body.get('error')}")
+        load_config(fresh=True)  # put the mirror back to what's live
+        return False
+    open(PENDING_PATH, "w").write("1")
+    ui.warn(f"The server answered {status} ({body.get('error', '')}) — saved on this Mac; it's sent with your next save or Deploy.")
+    return False
+
+def push_pending_settings():
+    """Sends this Mac's unsent settings. Returns True when the server has them (or nothing was pending)."""
+    if not settings_pending():
+        return True
+    with open(CONFIG_PATH) as f:
+        local = json.load(f)
+    try:
+        status, body = _admin("GET")
+    except Exception as e:
+        ui.err(f"Couldn't reach the server: {str(e)[:200]}")
+        return False
+    if status != 200:
+        ui.err(f"The server answered {status}: {body.get('error', '')}")
+        return False
+    if body.get("config") == local:
+        os.remove(PENDING_PATH)
+        return True
+    ui.warn("This Mac has settings changes the server doesn't (saved while it couldn't be reached).")
+    if not ui.confirm("Send this Mac's settings to the server now (replacing what's there)?", default=True):
+        return False
+    _revs[id(local)] = body.get("rev")
+    return save_config(local)
+
+def ensure_admin_token():
+    """Creates the settings-sync key (once): .env + Fly secret. Returns True when it's set up."""
+    if admin_token():
+        return True
+    ui.hint("Settings sync lets this app and the Discord bot edit the server's live settings directly.")
+    if not ui.confirm("Set it up now? (creates a private key in .env + Fly secrets; the monitor restarts ~10 s)", default=True):
+        return False
+    token = secrets.token_urlsafe(36)
+    write_env_file({"MONITOR_ADMIN_TOKEN": token})
+    return sync_env_to_server({"MONITOR_ADMIN_TOKEN": token}, "the settings-sync key", ask=False)
 
 
 # ── .env (gitignored — never committed) ───────────────────────────────────────
@@ -149,5 +279,5 @@ def git(*args):
     return subprocess.run(["git", *args], capture_output=True, text=True, cwd=REPO_ROOT)
 
 def undeployed_config():
-    """True when config.json has changes that aren't on GitHub (so not live)."""
-    return bool(git("status", "--porcelain", "config.json").stdout.strip())
+    """True when this Mac has settings the server doesn't have yet."""
+    return settings_pending()
