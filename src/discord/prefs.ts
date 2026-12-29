@@ -41,6 +41,12 @@ export function resetPrefs(p?: Prefs): void {
   prefs = p ?? { mutedProducts: {}, mutedWords: {}, pausedHunts: {}, pause: {} };
 }
 
+// Factory reset: every mute, pause and quiet hour gone (saved).
+export function clearPrefs(): void {
+  prefs = { mutedProducts: {}, mutedWords: {}, pausedHunts: {}, pause: {} };
+  save();
+}
+
 const live = (until: number | null | undefined, now: number) => until === null || (until !== undefined && until > now);
 
 export function getPrefs(now = Date.now()): Prefs {

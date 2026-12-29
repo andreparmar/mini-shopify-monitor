@@ -349,3 +349,23 @@ test("other colors that have your sizes in stock are listed", async () => {
   assert.equal(otherColorsLine(col, "a", [col.skus[0]]), "🎨 Your size in other colors: Heather Gray $40 (L Regular)");
   assert.equal(otherColorsLine(col, "a", []), null);
 });
+
+test("factory reset: template settings, bot looks kept, backup + undo point saved, prefs cleared", async () => {
+  const { factoryResetSettings } = await import("../settings");
+  const { clearPrefs, getPrefs, muteWord } = await import("./prefs");
+  updateSettings((c) => ((c.anf!.discordUsername = "My Bot"), "name"));
+  const before = readSettings().config;
+  const tpl = path.join(TMP, "template.json");
+  fs.writeFileSync(tpl, JSON.stringify({ stores: [], anf: { intervalSeconds: 45, watches: [], deals: [{ name: "Men's Deals", categories: ["12202"], discord: ["PRICE_DEALS"] }] } }));
+  const { backup } = factoryResetSettings(tpl, new Date("2026-12-29T01:02:03Z"));
+  assert.equal(backup, "config.backup-20261229-010203.json");
+  const after = readSettings().config;
+  assert.equal(after.anf!.watches.length, 0);
+  assert.equal(after.anf!.discordUsername, "My Bot");
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(TMP, backup), "utf-8")), before);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(TMP, "config.prev.json"), "utf-8")), before, "/settings undo restores it");
+  muteWord("dress", null);
+  clearPrefs();
+  assert.equal(Object.keys(getPrefs().mutedWords).length, 0);
+  assert.throws(() => factoryResetSettings(path.join(TMP, "missing.json")), /template/);
+});

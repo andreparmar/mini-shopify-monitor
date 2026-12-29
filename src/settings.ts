@@ -66,6 +66,28 @@ export function updateSettings(mutate: (c: MonitorConfig) => string): string {
   return what;
 }
 
+// ── Factory reset ────────────────────────────────────────────────────────────
+
+export const TEMPLATE_PATH = path.join(process.cwd(), "config.example.json");
+
+// Settings back to the starting template. The current settings are kept twice: as
+// config.prev.json (so "/settings undo" restores them) and as a dated backup file that no
+// later change overwrites. The bot's name + avatar carry over (looks, not behaviour).
+export function factoryResetSettings(templatePath = TEMPLATE_PATH, now = new Date()): { backup: string } {
+  if (!fs.existsSync(templatePath)) throw new Error("the starting template (config.example.json) is missing on the server");
+  const template = JSON.parse(fs.readFileSync(templatePath, "utf-8")) as MonitorConfig;
+  const { config: current } = readSettings();
+  if (template.anf && current.anf) {
+    if (current.anf.discordUsername) template.anf.discordUsername = current.anf.discordUsername;
+    if (current.anf.discordAvatarUrl) template.anf.discordAvatarUrl = current.anf.discordAvatarUrl;
+  }
+  const stamp = now.toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-");
+  const backup = path.join(path.dirname(liveConfigPath()), `config.backup-${stamp}.json`);
+  fs.writeFileSync(backup, readSettingsText(), "utf-8");
+  writeSettings(template, { reason: "factory reset" });
+  return { backup: path.basename(backup) };
+}
+
 // ── Apply = restart ───────────────────────────────────────────────────────────
 
 let restartTimer: NodeJS.Timeout | null = null;

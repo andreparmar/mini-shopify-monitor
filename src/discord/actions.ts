@@ -9,14 +9,14 @@ import { getDealsState, lastCheck, sharedAccount } from "../anf/hub";
 import { bagPercent, fmt, percentOff, sizeText, yourSkus, type DealListing } from "../anf/deals";
 import { record as journal } from "../anf/journal";
 import { stats, startedAt, ago } from "../anf/stats";
-import { updateSettings, restartPending } from "../settings";
+import { factoryResetSettings, updateSettings, restartPending } from "../settings";
 import type { AnfCollection, AnfSku, AnfWatch } from "../anf/types";
 import { activeHooks, labelsForChannel, hookUrl } from "./hooks";
 import { button, decodeId, encodeId, huntKey, linkButton, row, type ItemRef, type Parsed } from "./ids";
 import { T, onPost, privately, problem, reply, say, userOf, type Done, type Interaction, type Out } from "./interact";
 import { anfConfig, forgetConfigCache, huntByKey, liveBatch, liveCollection, liveSearch, liveStats, liveStores, mySizes, storesFor, watchesFor, type Mine } from "./live";
 import { findPost, forgetPost, markPosts, SOLD_OUT_COLOR, withBagButton, withStatus } from "./posts";
-import { getPrefs, muteProduct, muteWord } from "./prefs";
+import { clearPrefs, getPrefs, muteProduct, muteWord } from "./prefs";
 import { BAG_URL, COLOR, otherColorsLine, bagEmbed, bestPriceView, dealListLines, liveView, postedPriceOf, productEmbed, rewardsEmbed, storeLines, storeRows, ts, upsertField, type DealRow } from "./render";
 import { discord } from "./rest";
 
@@ -320,6 +320,16 @@ export async function onButton(i: Interaction): Promise<Out> {
       return privately(async () => ({ message: await rewardsMessage() }));
     case "ss":
       return reply({ embeds: [statusEmbed()] });
+    case "frx":
+      return { now: { type: T.UPDATE, data: { content: "✖️ Cancelled — nothing changed.", embeds: [], components: [] } } };
+    case "frs":
+      return onPost(async () => {
+        const { backup } = factoryResetSettings();
+        clearPrefs();
+        forgetConfigCache();
+        console.log(`[discord] factory reset (backup ${backup})`);
+        return { message: { content: `🏭 **Factory reset done.** Settings are back to the starting template; mutes, pauses and quiet hours are cleared.\n↩️ Changed your mind? \`/settings undo\` brings the settings back (backup kept: \`${backup}\`).\n${APPLY_NOTE}`, embeds: [], components: [] } };
+      });
     default:
       return say("That button isn't supported anymore.");
   }

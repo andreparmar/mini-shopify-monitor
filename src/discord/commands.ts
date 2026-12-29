@@ -12,7 +12,7 @@ import type { AnfDealHunt } from "../anf/types";
 import type { MonitorConfig } from "../types";
 import { APPLY_NOTE, bagMessage, bestDeals, deleteWatch, labelsFor, load, refreshedPost, rewardsMessage, saveWatch, statusEmbed, storeCheck } from "./actions";
 import { labelsForChannel, activeHooks, hookUrl } from "./hooks";
-import { alertButtons, decodeId, encodeId, type ItemRef } from "./ids";
+import { alertButtons, button, decodeId, encodeId, row, type ItemRef } from "./ids";
 import { T, durationText, optionsOf, parseDuration, privately, reply, say, type Done, type Interaction, type Out } from "./interact";
 import { anfConfig, ctxFor, forgetConfigCache, huntForGender, liveBatch, liveCollection, liveSearch, resolveItem, scoreName, watchesFor } from "./live";
 import { recentPosts } from "./posts";
@@ -107,6 +107,7 @@ export const COMMANDS = [
   { name: "status", description: "Is everything running?" },
   { name: "test", description: "Post a test alert with buttons in this channel" },
   { name: "help", description: "What every button and command does" },
+  { name: "reset", description: "Factory reset the monitor's settings (asks first; /settings undo brings them back)" },
   {
     name: "settings", description: "The monitor's settings", options: [
       { type: SUB, name: "show", description: "A summary" },
@@ -231,6 +232,8 @@ export async function onCommand(i: Interaction): Promise<Out> {
       return reply({ embeds: [helpEmbed()] });
     case "settings":
       return settingsCmd(s);
+    case "reset":
+      return reply(resetPrompt());
     default:
       return say("Unknown command — it may be from an older version. Try /help.");
   }
@@ -438,10 +441,34 @@ function helpEmbed(): any {
         "`/hunt list|set|exclude|include|pause|resume` — deal-hunt rules",
         "`/mute item|word|list|remove` · `/quiet set|off` · `/pause` `/resume`",
         "`/deals today|best` · `/bag` · `/rewards` · `/status` · `/test`",
-        "`/settings show|export|undo`",
+        "`/settings show|export|undo` · `/reset` (factory reset, asks first)",
       ].join("\n") },
       { name: "Good to know", inline: false, value: "Posts update themselves when an item sells out, comes back or goes up in price. Changes to watches/hunts restart the monitor (~10 s, nothing lost); mutes, pauses and quiet hours apply instantly. Only you can use the buttons." },
     ],
+  };
+}
+
+export function resetPrompt(): any {
+  const a = anfConfig();
+  const p = getPrefs();
+  const mutes = Object.keys(p.mutedProducts).length + Object.keys(p.mutedWords).length;
+  return {
+    embeds: [{
+      title: "🏭 Factory reset?",
+      color: COLOR.bad,
+      description: [
+        "This puts the monitor's settings back to the starting template:",
+        `• **${a.watches.length}** restock watch${a.watches.length === 1 ? "" : "es"} → removed`,
+        `• **${(a.deals ?? []).length}** deal hunt${(a.deals ?? []).length === 1 ? "" : "s"} → back to one default Men's hunt (60%+ off, size L)`,
+        "• check speeds, snapshots, coupon + bag alerts → defaults (off where the template has none)",
+        `• mutes, pauses, quiet hours → cleared${mutes ? ` (${mutes} muted)` : ""}`,
+        "",
+        "**Kept:** your secrets (webhooks, A&F sign-in, store location), what's already been posted (so nothing re-posts), and the bot's name + avatar.",
+        "**Undo:** `/settings undo` right after brings all the settings back (not the mutes); a dated backup file is also kept on the server.",
+        "The monitor restarts (~10 s) to apply it.",
+      ].join("\n"),
+    }],
+    components: [row(button("Factory reset", "🏭", encodeId("frs"), 4), button("Cancel", "✖️", encodeId("frx"), 2))],
   };
 }
 
