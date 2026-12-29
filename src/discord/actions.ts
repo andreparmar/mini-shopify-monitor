@@ -10,7 +10,7 @@ import { bagPercent, fmt, percentOff, sizeText, yourSkus, type DealListing } fro
 import { record as journal } from "../anf/journal";
 import { stats, startedAt, ago } from "../anf/stats";
 import { factoryResetSettings, updateSettings, restartPending } from "../settings";
-import type { AnfCollection, AnfSku, AnfWatch } from "../anf/types";
+import type { AnfCollection, AnfSku, AnfStoreWatch, AnfWatch } from "../anf/types";
 import { activeHooks, labelsForChannel, hookUrl } from "./hooks";
 import { button, decodeId, encodeId, huntKey, linkButton, row, type ItemRef, type Parsed } from "./ids";
 import { T, onPost, privately, problem, reply, say, userOf, type Done, type Interaction, type Out } from "./interact";
@@ -81,6 +81,7 @@ export interface WatchOpts {
   target?: number;
   autoCart?: boolean;
   stockChanges?: boolean;
+  stores?: AnfStoreWatch;
 }
 
 // Adds (or updates) a restock + price watch for this colorway and your sizes.
@@ -96,6 +97,7 @@ export function saveWatch(col: AnfCollection, productId: string, sizes: AnfSku[]
     const existing = anf.watches.find((w) => w.productId === productId);
     if (existing) {
       if (o.target !== undefined) existing.targetPrice = o.target;
+      if (o.stores) existing.stores = o.stores;
       if (o.phone) delete existing.phone;
       for (const l of o.labels) if (!(existing.discord ?? []).includes(l)) existing.discord = [...(existing.discord ?? []), l];
       return `updated the watch on ${existing.name}${o.target !== undefined ? ` (target ${fmt(o.target)})` : ""}`;
@@ -117,6 +119,7 @@ export function saveWatch(col: AnfCollection, productId: string, sizes: AnfSku[]
       autoCart: o.autoCart ?? false,
       stockChanges: o.stockChanges ?? false,
       ...(o.target !== undefined ? { targetPrice: o.target } : {}),
+      ...(o.stores ? { stores: o.stores } : {}),
     };
     anf.watches.push(w);
     return `now watching ${cw.name} (${w.sizeLabels!.join(", ")})`;

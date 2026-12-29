@@ -14,11 +14,13 @@ import { APPLY_NOTE, bagMessage, bestDeals, deleteWatch, labelsFor, load, refres
 import { labelsForChannel, activeHooks, hookUrl } from "./hooks";
 import { alertButtons, button, decodeId, encodeId, row, type ItemRef } from "./ids";
 import { T, durationText, optionsOf, parseDuration, privately, reply, say, type Done, type Interaction, type Out } from "./interact";
-import { anfConfig, ctxFor, forgetConfigCache, huntForGender, liveBatch, liveCollection, liveSearch, PickError, resolveItem, scoreName, watchesFor } from "./live";
+import { anfConfig, ctxFor, forgetConfigCache, huntForGender, liveBatch, liveCollection, liveSearch, liveStores, PickError, resolveItem, scoreName, watchesFor } from "./live";
 import { recentPosts } from "./posts";
 import { getPrefs, muteProduct, muteWord, pauseHunt, resumeHunt, setPause, setQuiet, unmute } from "./prefs";
 import { COLOR, dealListLines, productEmbed, ts, type DealRow } from "./render";
-import { postDiscord } from "../notifier";
+import { anfStoreName, postDiscord } from "../notifier";
+import { readStoreLocation } from "../anf/monitor";
+import type { AnfStoreWatch } from "../anf/types";
 
 // ── Definitions ──────────────────────────────────────────────────────────────
 
@@ -47,6 +49,12 @@ export const COMMANDS = [
         { type: STR, name: "sizes", description: "e.g. L, XL Regular (default: your hunt's sizes)" },
         { type: BOOL, name: "auto_cart", description: "Add it to your bag the moment it restocks" },
         { type: BOOL, name: "stock_pings", description: "Ping on every unit-count change too" },
+        { type: BOOL, name: "in_store", description: "Also check your stores (same stores as your other watches/hunts)" },
+      ] },
+      { type: SUB, name: "stores", description: "Turn in-store checks on/off for a watch, and pick the stores", options: [
+        { type: STR, name: "watch", description: "Which watch", required: true, autocomplete: true },
+        { type: BOOL, name: "on", description: "On or off", required: true },
+        { type: INT, name: "radius", description: "Miles around you to look (default: same as your other stores)", min_value: 5, max_value: 250 },
       ] },
       { type: SUB, name: "list", description: "Your watches" },
       { type: SUB, name: "remove", description: "Stop watching an item", options: [{ type: STR, name: "watch", description: "Which watch", required: true, autocomplete: true }] },
@@ -168,6 +176,61 @@ function startOfDay(tz: string, now = new Date()): number {
 }
 
 const tz = () => anfConfig().report?.timezone ?? "America/New_York";
+
+// The stores your other watches / hunts use (same picks), else every store within 50 mi.
+export function defaultStores(): AnfStoreWatch {
+  const a = anfConfig();
+  const st = a.watches.find((w) => w.stores)?.stores ?? (a.deals ?? []).find((h) => h.stores)?.stores;
+  return st ? JSON.parse(JSON.stringify(st)) : { radiusMiles: Number((a as { lastRadius?: number }).lastRadius) || 50, storeNumbers: [] };
+}
+
+function storesText(st: AnfStoreWatch): string {
+  return st.storeNumbers.length ? st.storeNumbers.map((n) => st.storeNames?.[n] ?? `#${n}`).join(", ") : `every store within ${st.radiusMiles} mi`;
+}
+
+function setWatchStores(productId: string, stores: AnfStoreWatch | null): string {
+  const what = updateSettings((c) => {
+    const ws = c.anf!.watches.filter((w) => w.productId === productId);
+    if (!ws.length) throw new Error("pick one of your watches from the list");
+    for (const w of ws) stores ? (w.stores = stores) : delete w.stores;
+    return stores ? `in-store on for ${ws[0].name}: ${storesText(stores)}` : `in-store off for ${ws[0].name}`;
+  });
+  forgetConfigCache();
+  return what;
+}
+
+// On: saves your usual stores right away, then offers the stores near you to fine-tune.
+async function watchStores(productId: string, on: boolean, radius?: number): Promise<Done> {
+  const w = watchesFor(productId)[0];
+  if (!w) throw new Error("pick one of your watches from the list");
+  if (!on) return { message: { content: `🏬 ${setWatchStores(productId, null)}.\n${APPLY_NOTE}` } };
+  if (!readStoreLocation()) throw new Error("in-store checks need your location on the server (ANF_STORE_LOCATION) — set it in cli.py → store setup");
+  const base = w.stores ?? defaultStores();
+  const st: AnfStoreWatch = { ...base, radiusMiles: radius ?? base.radiusMiles };
+  // Stores near you that carry this item's sizes (one request), nearest first.
+  const ref = { collectionId: w.collectionId ?? "", productId, ctx: "w" as const };
+  const l = await load(ref);
+  const skus = (l.m.mine.length ? l.m.mine : l.m.own).map((x) => x.shortSku);
+  const { stores } = await liveStores(skus, st.radiusMiles, l.pdpUrl);
+  const near = [...stores].sort((a, b) => a.distanceMiles - b.distanceMiles).slice(0, 25);
+  // Keep only picks that are still in range.
+  st.storeNumbers = st.storeNumbers.filter((n) => near.some((x) => x.storeNumber === n));
+  st.storeNames = Object.fromEntries(st.storeNumbers.map((n) => [n, anfStoreName(near.find((x) => x.storeNumber === n)!)]));
+  const saved = setWatchStores(productId, st);
+  if (!near.length) return { message: { content: `🏬 ${saved} — but A&F lists no stores within ${st.radiusMiles} mi of you. Try a bigger \`radius\`.\n${APPLY_NOTE}` } };
+  return {
+    message: {
+      content: `🏬 ${saved}.\nWant different stores? Pick them below (pick none = every store within ${st.radiusMiles} mi).\n${APPLY_NOTE}`,
+      components: [{
+        type: 1,
+        components: [{
+          type: 3, custom_id: encodeId("wst", ref, String(st.radiusMiles)), placeholder: "Stores to check", min_values: 0, max_values: near.length,
+          options: near.map((x) => ({ label: anfStoreName(x).slice(0, 100), description: `${Math.round(x.distanceMiles)} mi${x.city ? ` · ${x.city}` : ""}`.slice(0, 100), value: x.storeNumber, default: st.storeNumbers.includes(x.storeNumber) })),
+        }],
+      }],
+    },
+  };
+}
 
 // A near-miss (discontinued link, item # not exact) → a pick-list instead of an error.
 async function pickable(fn: () => Promise<Done>): Promise<Done> {
@@ -291,6 +354,7 @@ async function watchCmd(s: string, opts: Record<string, any>, i: Interaction): P
     return reply({ embeds: [{ title: `👀 Watches (${ws.length})`, color: COLOR.info, description: ws.map((w) => `**${w.name}** — ${(w.sizeLabels ?? w.sizes).join(", ") || "all sizes"}${w.targetPrice ? ` · 🎯 ${fmt(w.targetPrice)}` : ""} · ${w.phone === false ? "Discord only" : "phone"}${w.discord?.length ? ` + ${w.discord.join(", ")}` : ""}${w.autoCart ? " · auto-cart" : ""}${w.stores ? " · in-store" : ""}`).join("\n").slice(0, 4096) || "No watches." }] });
   }
   if (s === "remove") return privately(async () => ({ message: { content: `🗑️ ${deleteWatch(String(opts.watch))}.\n${APPLY_NOTE}` } }));
+  if (s === "stores") return privately(() => watchStores(String(opts.watch), !!opts.on, opts.radius));
   if (s === "target") {
     return privately(async () => {
       const pid = String(opts.watch);
@@ -316,8 +380,9 @@ async function watchCmd(s: string, opts: Record<string, any>, i: Interaction): P
       if (sizeWords.length) sizes = sizes.filter((sku) => sizeWords.includes(sku.size.toUpperCase()));
       if (!sizes.length) throw new Error(`none of "${opts.sizes}" exists for this item — it has ${[...new Set(l.m.own.map(sizeText))].join(", ")}`);
     }
-    const what = saveWatch(l.col, ref.productId, sizes, { phone: opts.where === "phone", labels: labelsFor(i), target: opts.target, autoCart: opts.auto_cart, stockChanges: opts.stock_pings });
-    return { message: { content: `👀 ${what.charAt(0).toUpperCase() + what.slice(1)} — ${opts.where === "phone" ? "phone + Discord" : "Discord"}${opts.target ? `, target ${fmt(opts.target)}` : ""}${opts.auto_cart ? ", auto-cart on" : ""}.\n${APPLY_NOTE}` } };
+    if (opts.in_store && !readStoreLocation()) throw new Error("in-store checks need your location on the server (ANF_STORE_LOCATION) — set it in cli.py → store setup");
+    const what = saveWatch(l.col, ref.productId, sizes, { phone: opts.where === "phone", labels: labelsFor(i), target: opts.target, autoCart: opts.auto_cart, stockChanges: opts.stock_pings, ...(opts.in_store ? { stores: defaultStores() } : {}) });
+    return { message: { content: `👀 ${what.charAt(0).toUpperCase() + what.slice(1)} — ${opts.where === "phone" ? "phone + Discord" : "Discord"}${opts.target ? `, target ${fmt(opts.target)}` : ""}${opts.auto_cart ? ", auto-cart on" : ""}${opts.in_store ? `, in-store at ${storesText(defaultStores())}` : ""}.\n${APPLY_NOTE}` } };
   }));
 }
 
@@ -452,7 +517,7 @@ function helpEmbed(): any {
       ].join("\n") },
       { name: "Commands", inline: false, value: [
         "`/stock` `/instore` `/search` — look anything up live",
-        "`/watch add|list|remove|target` — watches",
+        "`/watch add|list|remove|target|stores` — watches (+ in-store checks)",
         "`/hunt list|set|exclude|include|pause|resume` — deal-hunt rules",
         "`/mute item|word|list|remove` · `/quiet set|off` · `/pause` `/resume`",
         "`/deals today|best` · `/bag` · `/rewards` · `/status` · `/test`",
@@ -522,6 +587,14 @@ function settingsCmd(s: string): Out {
 
 export async function onSelect(i: Interaction): Promise<Out> {
   const p = decodeId(i.data?.custom_id ?? "");
+  if (p?.act === "wst") {
+    const picked: string[] = (i.data?.values ?? []).map(String);
+    const opts: any[] = (i.message?.components ?? []).flatMap((r: any) => r.components ?? []).find((c: any) => c.custom_id === i.data?.custom_id)?.options ?? [];
+    return { defer: "update", run: async () => {
+      const st: AnfStoreWatch = { radiusMiles: Number(p.extra) || 50, storeNumbers: picked, storeNames: Object.fromEntries(picked.map((n) => [n, opts.find((o) => o.value === n)?.label ?? `#${n}`])) };
+      return { message: { content: `🏬 ${setWatchStores(p.productId, st)}.\n${APPLY_NOTE}`, components: [] } };
+    } };
+  }
   const v = String(i.data?.values?.[0] ?? "");
   const m = /^p:(\d+):(\d+)$/.exec(v);
   if (!p || p.act !== "pick" || !m) return say("That menu is from an older version.");
