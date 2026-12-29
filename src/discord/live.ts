@@ -31,7 +31,11 @@ let lastAt = 0;
 let blockedUntil = 0;
 export const liveStats = { requests: 0, cached: 0, blocks: 0 };
 
-function queued<T>(fn: (c: AnfClient) => Promise<T>): Promise<T> {
+// A product PAGE being challenged is normal from a server IP (the monitor never relies on
+// pages for that reason) — it's not a block of A&F's API, so it never pauses the buttons.
+export class PageBlockedError extends Error {}
+
+function queued<T>(fn: (c: AnfClient) => Promise<T>, opts: { page?: boolean } = {}): Promise<T> {
   const run = async () => {
     if (Date.now() < blockedUntil) {
       throw new BusyError(`A&F asked us to slow down — on-demand checks are paused for ${Math.ceil((blockedUntil - Date.now()) / 60_000)} more min (the monitor itself keeps running)`);
@@ -43,9 +47,15 @@ function queued<T>(fn: (c: AnfClient) => Promise<T>): Promise<T> {
       return await fn(client);
     } catch (err) {
       if (err instanceof AnfBlockedError) {
+        if (opts.page) {
+          console.warn(`[discord][live] product page challenged (normal for a server; buttons not paused): ${err.message.slice(0, 150)}`);
+          client.reset();
+          throw new PageBlockedError("A&F won't show that product page to the server");
+        }
         liveStats.blocks++;
         blockedUntil = Date.now() + BLOCK_COOLDOWN_MS;
         client.reset();
+        console.warn(`[discord][live] A&F API challenged an on-demand check — buttons pause ${BLOCK_COOLDOWN_MS / 60_000} min: ${err.message.slice(0, 200)}`);
         throw new BusyError("A&F challenged the request — on-demand checks pause 5 min so the monitor stays safe");
       }
       throw err;
@@ -297,16 +307,30 @@ export async function resolveItem(input: string): Promise<Resolved> {
         if (cw) return { collectionId: col.collectionId, productId: id, name: cw.name, pdpUrl: cw.pdpUrl };
       }
     }
-    // Sold-out items drop out of A&F's search: read the product page itself.
+    // A shorter search (first words of the name) sometimes lists a colorway the full name doesn't.
+    const short = term.split(" ").slice(0, 3).join(" ");
+    if (short !== term) {
+      const more = (await liveSearch(short, "newest")).filter((l) => !results.some((r) => r.collectionId === l.collectionId) && scoreName(term, l.name) >= 0.99).slice(0, 8);
+      const hit = more.find((l) => l.productId === id);
+      if (hit) return { collectionId: hit.collectionId, productId: id, name: hit.name, pdpUrl: hit.pdpUrl };
+      if (more.length) {
+        const cols = await liveBatch(more.map((l) => ({ collectionId: l.collectionId, productId: l.productId })), more[0].pdpUrl);
+        for (const col of cols.values()) {
+          const cw = col.colorways.find((c) => c.productId === id);
+          if (cw) return { collectionId: col.collectionId, productId: id, name: cw.name, pdpUrl: cw.pdpUrl };
+        }
+      }
+    }
+    // Last resort: the product page itself (often refused to servers — never pauses anything).
     try {
-      const page = await queued((c) => c.getPage(s.split("#")[0]));
+      const page = await queued((c) => c.getPage(s.split("#")[0]), { page: true });
       const col = parsePdp(page.html);
       const cw = col.colorways.find((c) => c.productId === id) ?? col.colorways.find((c) => c.productId === col.pageProductId) ?? col.colorways[0];
       if (cw && col.collectionId) return { collectionId: col.collectionId, productId: cw.productId, name: cw.name, pdpUrl: cw.pdpUrl };
     } catch (err) {
       if (err instanceof BusyError) throw err;
     }
-    throw new Error("couldn't open that link (A&F's search doesn't list it and the page didn't load) — try the item's name, or again in a minute");
+    throw new Error("couldn't find that link's item — A&F's search doesn't list it (usually it's sold out in every color) and A&F won't open its page for the server. Try the item's name, or a link to a color that's in stock.");
   }
   const best = [...results].sort((a, b) => scoreName(s, b.name) - scoreName(s, a.name))[0];
   if (!best || scoreName(s, best.name) < 0.5) throw new Error(`nothing on A&F matches "${s}" — try fewer words, or paste the link`);
