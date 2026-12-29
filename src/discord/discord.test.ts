@@ -378,3 +378,42 @@ test("item numbers match a colorway's store #, web # or KIC (digits only)", asyn
   assert.equal(colorwayHasNumber(cw, "122-488-01754-478"), false);
   assert.equal(colorwayHasNumber({ kicId: "", storeItemNumber: null, webItemNumber: null }, "122-488-01744-220"), false);
 });
+
+test("a saved change reaches the running monitor live (no restart)", async () => {
+  const { setLiveConfig, liveAnf, liveVersion } = await import("../liveconfig");
+  setLiveConfig(JSON.parse(JSON.stringify(readSettings().config)));
+  const v = liveVersion();
+  updateSettings((c) => ((c.anf!.deals![0].minPercentOff = 55), "55%"));
+  assert.equal(liveVersion(), v + 1);
+  assert.equal(liveAnf().deals![0].minPercentOff, 55);
+});
+
+test("price-error rules per hunt: off, custom %, custom $, no ping", async () => {
+  const { findDeals, everyoneReason } = await import("../anf/deals");
+  const l = { productId: "1", name: "Tee", collectionId: "c", kicId: "", pdpUrl: "", department: "men's", kids: false, original: 50, sale: 9, member: null, memberLabel: null, flag: "clearance", bagPct: 0, promo: null };
+  const base = { name: "H", categories: ["1"], discord: ["X"], minPercentOff: 60 };
+  assert.equal(findDeals(base, [l], {})[0].kind, "NEW DEAL"); // 82% off: under the default 85
+  assert.equal(findDeals({ ...base, priceErrors: { percentOff: 80 } }, [l], {})[0].kind, "PRICE ERROR");
+  assert.equal(findDeals({ ...base, priceErrors: { under: 10 } }, [l], {})[0].kind, "PRICE ERROR");
+  assert.equal(findDeals({ ...base, priceErrors: false }, [{ ...l, sale: 2 }], {})[0].kind, "NEW DEAL");
+  const pe = { kind: "PRICE ERROR" as const, pct: 90, price: 5, was: null };
+  assert.match(everyoneReason({ ...base, everyone: { percentOff: 95 } }, pe, true)!, /price error/);
+  assert.equal(everyoneReason({ ...base, everyone: { percentOff: 95 }, priceErrors: { ping: false } }, pe, true), null);
+});
+
+test("'add back what's missing' keeps what you have and adds only what's gone", async () => {
+  const { mergeMissing } = await import("./manage");
+  const now = { stores: [], anf: { intervalSeconds: 45, watches: [{ name: "A", productId: "1" }], deals: [{ name: "Men's Deals", minPercentOff: 50 }] } } as any;
+  const old = { stores: [], anf: { intervalSeconds: 45, watches: [], deals: [{ name: "Men's Deals", minPercentOff: 60 }, { name: "Woman's Deals" }], accountAlerts: { discord: ["P"] }, report: { times: ["09:00"], timezone: "America/New_York", discord: ["H"] } } } as any;
+  const { config, added } = mergeMissing(now, old);
+  assert.deepEqual(added, ["hunt Woman's Deals", "coupon + bag alerts", "snapshot report"]);
+  assert.equal(config.anf!.deals![0].minPercentOff, 50, "your current Men's settings are kept");
+  assert.equal(config.anf!.watches.length, 1);
+});
+
+test("channel labels from channel names", async () => {
+  const { labelFromName } = await import("./hooks");
+  assert.equal(labelFromName("womens-deals"), "WOMENS_DEALS");
+  assert.equal(labelFromName("💸 price drops"), "PRICE_DROPS");
+  assert.equal(labelFromName("✨"), "CHANNEL");
+});

@@ -22,6 +22,7 @@ import { readStoreLocation } from "./monitor";
 import { searchStoreStock } from "./stores";
 import { backEvent, backExpired, enrollBack, pickDue, type BackInfo, type BackWatch } from "./dealwatch";
 import { lastCheck, registerDealsState } from "./hub";
+import { hasLiveConfig, liveAnf, liveVersion } from "../liveconfig";
 import { markPosts } from "../discord/posts";
 import { dealHidden, huntPaused, quietNow } from "../discord/prefs";
 import type { AnfCollection, AnfConfig, AnfDealHunt, AnfSku } from "./types";
@@ -202,7 +203,8 @@ export function findDeals(hunt: AnfDealHunt, listings: DealListing[], memory: Re
     const prev = memory[l.productId];
     // A price error looks like: 85%+ off, under $3, or the price halving between two scans
     // to 75%+ off. A halving to 50–74% off is A&F's normal sale pattern, not an error.
-    const errorBy = pct >= 85 ? "deep" : price < 3 ? "cheap" : prev !== undefined && price <= prev.price * 0.5 && pct >= HALVED_ERROR_MIN_PCT ? "halved" : undefined;
+    const pe = hunt.priceErrors;
+    const errorBy = pe === false ? undefined : pct >= (pe?.percentOff ?? 85) ? "deep" : price < (pe?.under ?? 3) ? "cheap" : prev !== undefined && price <= prev.price * 0.5 && pct >= HALVED_ERROR_MIN_PCT ? "halved" : undefined;
     const errorish = errorBy !== undefined;
     const qualifies = pct >= minPct || (hunt.maxPrice !== undefined && price <= hunt.maxPrice);
     if (!qualifies && !errorish) continue;
@@ -258,7 +260,7 @@ export function limitEveryone<T extends { everyone?: string | null; kind?: strin
 export function everyoneReason(hunt: AnfDealHunt, d: Pick<AnfDealItem, "kind" | "pct" | "price" | "was">, initialized: boolean): string | null {
   const e = hunt.everyone;
   if (!e || !initialized) return null;
-  if (d.kind === "PRICE ERROR") return `possible price error · ${d.pct}% off`;
+  if (d.kind === "PRICE ERROR") return hunt.priceErrors && hunt.priceErrors.ping === false ? null : `possible price error · ${d.pct}% off`;
   const drop = d.was ? Math.round((1 - d.price / d.was) * 100) : 0;
   if (e.drop !== undefined && d.was && drop >= e.drop) return `price fell ${drop}% (${fmt(d.was)} → ${fmt(d.price)})`;
   if (e.percentOff !== undefined && d.pct >= e.percentOff) return `${d.pct}% off`;
@@ -327,19 +329,30 @@ export interface DealsState {
   promosInitialized?: boolean;
 }
 
-export async function runAnfDeals(config: AnfConfig): Promise<void> {
-  const hunts = config.deals ?? [];
-  if (hunts.length === 0) return;
+export async function runAnfDeals(initial: AnfConfig): Promise<void> {
+  // Hunts, rules and scan speeds are read fresh every round: a change from Discord / cli.py
+  // applies on the next scan (no restart). With no hunts it idles.
+  const cfg = (): AnfConfig => (hasLiveConfig() ? liveAnf() : initial);
+  const config = { get discordUsername() { return cfg().discordUsername; }, get discordAvatarUrl() { return cfg().discordAvatarUrl; } };
   const client = new AnfClient(); // its own session; the restock monitor's is untouched
   const health = new Health("deal hunt");
   const state = loadState<DealsState>(STATE_NAME);
   state.hunts ??= {};
   state.promos ??= {};
   registerDealsState(() => state);
-  const range = config.dealIntervalRangeMinutes ?? DEFAULT_RANGE_MIN;
-  const pacer = new Pacer(range[0] * 60, range[1] * 60);
-  const fastDesc = config.dealFastLaneMinutes === false ? "" : `, cheapest + newest items every ${(config.dealFastLaneMinutes || DEFAULT_FAST_MIN).join("–")} min`;
-  console.log(`[anf][deals] Starting — ${hunts.length} hunt(s), a full scan every ${range[0]}–${range[1]} min${fastDesc}: ${hunts.map(describeHunt).join(" · ")}`);
+  const fullRange = () => cfg().dealIntervalRangeMinutes ?? DEFAULT_RANGE_MIN;
+  const fastRangeOf = () => (cfg().dealFastLaneMinutes === false ? null : (cfg().dealFastLaneMinutes || DEFAULT_FAST_MIN));
+  let describedFor = -1;
+  const describe = (why: string) => {
+    if (describedFor === liveVersion()) return;
+    describedFor = liveVersion();
+    const hunts = cfg().deals ?? [];
+    const range = fullRange();
+    const fr = fastRangeOf();
+    if (!hunts.length) console.log(`[anf][deals] ${why} — no deal hunts (idle)`);
+    else console.log(`[anf][deals] ${why} — ${hunts.length} hunt(s), a full scan every ${range[0]}–${range[1]} min${fr ? `, cheapest + newest items every ${fr.join("–")} min` : ""}: ${hunts.map(describeHunt).join(" · ")}`);
+  };
+  describe("Starting");
 
   const discordOpts = (hunt: AnfDealHunt) => ({ labels: hunt.discord ?? [], username: config.discordUsername, avatarUrl: config.discordAvatarUrl });
 
@@ -692,8 +705,9 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
   };
 
   const tick = async (fast: boolean) => {
+    describe("Settings changed");
     let firstHunt = true;
-    for (const hunt of hunts) {
+    for (const hunt of cfg().deals ?? []) {
       if (health.paused(hunt.name)) continue;
       if (huntPaused(hunt.name)) continue; // paused from Discord (/hunt pause, /pause deals)
       try {
@@ -710,10 +724,25 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
   };
 
   await sleep(jitter(90_000)); // let the restock monitor settle first
-  const fastRange = config.dealFastLaneMinutes === false ? null : (config.dealFastLaneMinutes ?? DEFAULT_FAST_MIN);
-  const fastPacer = fastRange ? new Pacer(fastRange[0] * 60, fastRange[1] * 60) : null;
+  let range = fullRange();
+  let pacer = new Pacer(range[0] * 60, range[1] * 60);
+  let fastRange = fastRangeOf();
+  let fastPacer = fastRange ? new Pacer(fastRange[0] * 60, fastRange[1] * 60) : null;
   let nextFull = 0;
+  let seenVersion = liveVersion();
   for (;;) {
+    // New scan speeds apply from the next wait; a changed hunt list gets a full scan now.
+    if (liveVersion() !== seenVersion) {
+      seenVersion = liveVersion();
+      const r = fullRange();
+      if (r[0] !== range[0] || r[1] !== range[1]) (range = r), (pacer = new Pacer(r[0] * 60, r[1] * 60)), (nextFull = Math.min(nextFull, Date.now() + pacer.nextMs()));
+      const f = fastRangeOf();
+      if (JSON.stringify(f) !== JSON.stringify(fastRange)) (fastRange = f), (fastPacer = f ? new Pacer(f[0] * 60, f[1] * 60) : null);
+    }
+    if (!(cfg().deals ?? []).length) {
+      await sleep(60_000);
+      continue;
+    }
     const full = Date.now() >= nextFull;
     try {
       await tick(!full);
@@ -721,8 +750,18 @@ export async function runAnfDeals(config: AnfConfig): Promise<void> {
       console.error("[anf][ERROR] deal hunt crashed:", err);
     }
     if (full) nextFull = Date.now() + pacer.nextMs();
+    // Wait for the next scan — but wake early when the settings change (new hunt → scan it now).
     const untilFull = Math.max(0, nextFull - Date.now());
-    await sleep(fastPacer ? Math.min(fastPacer.nextMs(), untilFull) : untilFull);
+    const wait = fastPacer ? Math.min(fastPacer.nextMs(), untilFull) : untilFull;
+    const v = liveVersion();
+    const huntsKey = JSON.stringify((cfg().deals ?? []).map(huntSourcesKey));
+    for (let waited = 0; waited < wait; waited += 5_000) {
+      await sleep(Math.min(5_000, wait - waited));
+      if (liveVersion() !== v) {
+        if (JSON.stringify((cfg().deals ?? []).map(huntSourcesKey)) !== huntsKey) nextFull = 0; // a hunt added / its sections changed
+        break;
+      }
+    }
   }
 }
 

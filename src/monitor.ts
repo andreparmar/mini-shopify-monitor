@@ -1,6 +1,8 @@
 import { loadState, saveState } from "./state";
 import { HTTP_TIMEOUT_MS, sendRestockAlert } from "./notifier";
 import { liveConfigPath, loadConfig } from "./config";
+import { onConfigChange, setLiveConfig } from "./liveconfig";
+import { installLogBuffer } from "./logbuffer";
 import { runAnf } from "./anf/monitor";
 import { runAnfDeals } from "./anf/deals";
 import { loadCheckoutDetailsFromEnv, resolveCartLinksConfig } from "./cartLinks";
@@ -195,7 +197,7 @@ async function poll(
   }
 }
 
-async function runStore(config: MonitorConfig, store: StoreConfig, checkoutDetails: CheckoutDetails): Promise<void> {
+async function runStore(config: MonitorConfig, store: StoreConfig, checkoutDetails: CheckoutDetails, stopped: () => boolean = () => false): Promise<void> {
   const intervalMs = store.intervalSeconds * 1000;
   console.log(`[${store.name}] Starting — polling ${store.url} every ${store.intervalSeconds}s`);
 
@@ -228,6 +230,10 @@ async function runStore(config: MonitorConfig, store: StoreConfig, checkoutDetai
       rateLimitedStreak = 0;
     }
     setTimeout(async () => {
+      if (stopped()) {
+        console.log(`[${store.name}] stopped (removed or changed in the settings)`);
+        return;
+      }
       // Stay in silent-baseline mode until a baseline poll has actually succeeded. Otherwise
       // a baseline lost to a 429 leaves state empty, and the first successful poll would
       // alert on every in-stock variant as a "new drop".
@@ -243,12 +249,14 @@ async function runStore(config: MonitorConfig, store: StoreConfig, checkoutDetai
 }
 
 async function main() {
+  installLogBuffer();
   if (!process.env.NTFY_TOPIC) {
     console.error("[FATAL] Missing required env var: NTFY_TOPIC");
     process.exit(1);
   }
 
   const config = loadConfig();
+  setLiveConfig(config);
   const checkoutDetails = loadCheckoutDetailsFromEnv();
   const anfWatches = config.anf?.watches.length ?? 0;
   console.log(`[INIT] Loaded ${config.stores.length} store(s) and ${anfWatches} A&F watch(es) from ${liveConfigPath().replace(process.cwd() + "/", "")}`);
@@ -260,11 +268,32 @@ async function main() {
     new Promise((r) => setTimeout(r, 20_000)),
   ]);
 
-  // Run all loops in parallel — each manages its own interval
+  // Shopify stores follow the live settings: added → started, removed → stopped, changed →
+  // restarted with the new settings (each keeps its saved state).
+  const shopify = new Map<string, { json: string; stop: boolean }>();
+  const syncStores = (c: MonitorConfig) => {
+    const want = new Map(c.stores.map((st) => [st.name, JSON.stringify(st)]));
+    for (const [name, run] of shopify) {
+      if (want.get(name) !== run.json) {
+        run.stop = true;
+        shopify.delete(name);
+      }
+    }
+    for (const st of c.stores) {
+      if (shopify.has(st.name)) continue;
+      const run = { json: JSON.stringify(st), stop: false };
+      shopify.set(st.name, run);
+      void runStore(c, st, checkoutDetails, () => run.stop).catch((err) => console.error(`[${st.name}] crashed:`, err));
+    }
+  };
+  syncStores(config);
+  onConfigChange((next) => syncStores(next));
+
+  // A&F loops always run (they idle with nothing to do), so a watch or hunt added later
+  // from Discord / cli.py starts being checked on the next round — no restart.
   await Promise.all([
-    ...config.stores.map((store) => runStore(config, store, checkoutDetails)),
-    ...(config.anf && anfWatches > 0 ? [runAnf(config.anf)] : []),
-    ...(config.anf?.deals?.length ? [runAnfDeals(config.anf)] : []),
+    runAnf(config.anf ?? { intervalSeconds: 45, watches: [] }),
+    runAnfDeals(config.anf ?? { intervalSeconds: 45, watches: [] }),
   ]);
 }
 

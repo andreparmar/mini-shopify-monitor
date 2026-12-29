@@ -20,7 +20,7 @@ import { clearPrefs, getPrefs, muteProduct, muteWord } from "./prefs";
 import { BAG_URL, COLOR, otherColorsLine, bagEmbed, bestPriceView, dealListLines, liveView, postedPriceOf, productEmbed, rewardsEmbed, storeLines, storeRows, ts, upsertField, type DealRow } from "./render";
 import { discord } from "./rest";
 
-export const APPLY_NOTE = "-# Applying now — the monitor restarts in ~10 s to pick it up (nothing is lost).";
+export const APPLY_NOTE = "-# Applied — the monitor uses it from its next check (no restart).";
 const CHECKOUT_URL = "https://www.abercrombie.com/shop/us/checkout";
 
 // ── Shared steps ─────────────────────────────────────────────────────────────
@@ -238,6 +238,9 @@ export async function bestDeals(huntName?: string, limit = 10): Promise<any> {
 // ── Buttons ──────────────────────────────────────────────────────────────────
 
 export async function onButton(i: Interaction): Promise<Out> {
+  const { onManageComponent } = await import("./manage");
+  const managed = await onManageComponent(i);
+  if (managed) return managed;
   const p = decodeId(i.data?.custom_id ?? "");
   if (!p) return say("That button is from an older version — it no longer does anything.");
   const msg = i.message;

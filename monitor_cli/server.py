@@ -34,7 +34,8 @@ def needed_secrets(config, env):
         needed.update(f"DISCORD_WEBHOOK_{l}" for l in alerts.get("discord", []))
         needed.add("ANF_SESSION")
     needed.update(f"DISCORD_WEBHOOK_{l}" for l in (anf.get("report") or {}).get("discord", []))
-    return needed
+    from .store import bot_labels
+    return needed - {f"DISCORD_WEBHOOK_{l}" for l in bot_labels()}
 
 def push_preflight():
     """Checks everything before a deploy. Blocks on anything that could break the server, leak

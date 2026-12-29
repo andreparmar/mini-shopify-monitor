@@ -19,6 +19,7 @@ import { recentPosts } from "./posts";
 import { getPrefs, muteProduct, muteWord, pauseHunt, resumeHunt, setPause, setQuiet, unmute } from "./prefs";
 import { COLOR, dealListLines, productEmbed, ts, type DealRow } from "./render";
 import { anfStoreName, postDiscord } from "../notifier";
+import { HUNT_SUBS, MANAGE_COMMANDS, SETTINGS_SUBS, WATCH_SUBS, manageSuggest, onManageCommand, onManageComponent } from "./manage";
 import { readStoreLocation } from "../anf/monitor";
 import type { AnfStoreWatch } from "../anf/types";
 
@@ -74,7 +75,7 @@ export const COMMANDS = [
         { type: INT, name: "everyone_off", description: "@everyone at this % off or more (0 = off)", min_value: 0, max_value: 100 },
       ] },
       { type: SUB, name: "exclude", description: "Never post items with this word", options: [huntOpt(), { type: STR, name: "word", description: "e.g. sock", required: true }] },
-      { type: SUB, name: "include", description: "Stop excluding a word", options: [huntOpt(), { type: STR, name: "word", description: "The excluded word", required: true }] },
+      { type: SUB, name: "unexclude", description: "Stop excluding a word", options: [huntOpt(), { type: STR, name: "word", description: "The excluded word", required: true }] },
       { type: SUB, name: "pause", description: "Pause a hunt", options: [huntOpt(), dur("How long: 2h, 1d… (default 2h)")] },
       { type: SUB, name: "resume", description: "Resume a paused hunt", options: [huntOpt()] },
     ],
@@ -124,6 +125,14 @@ export const COMMANDS = [
     ],
   },
 ];
+
+// Everything else cli.py can do (manage.ts), merged in.
+for (const c of COMMANDS as any[]) {
+  if (c.name === "watch") c.options.push(...WATCH_SUBS);
+  if (c.name === "hunt") c.options.push(...HUNT_SUBS);
+  if (c.name === "settings") c.options.push(...SETTINGS_SUBS);
+}
+(COMMANDS as any[]).push(...MANAGE_COMMANDS);
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -250,6 +259,8 @@ async function pickable(fn: () => Promise<Done>): Promise<Done> {
 // ── Handlers ─────────────────────────────────────────────────────────────────
 
 export async function onCommand(i: Interaction): Promise<Out> {
+  const managed = await onManageCommand(i);
+  if (managed) return managed;
   const { sub, opts } = optionsOf(i);
   const name = i.data?.name;
   const s = sub[0];
@@ -411,7 +422,7 @@ async function huntCmd(s: string, opts: Record<string, any>): Promise<Out> {
         h.exclude = [...(h.exclude ?? []), w];
         return `excludes "${w}"`;
       });
-    } else if (s === "include") {
+    } else if (s === "unexclude") {
       const w = String(opts.word).trim().toLowerCase();
       what = editHunt(opts.hunt, (h) => {
         if (!h.exclude?.includes(w)) throw new Error(`"${w}" isn't excluded (excluded: ${(h.exclude ?? []).join(", ") || "nothing"})`);
@@ -515,15 +526,12 @@ function helpEmbed(): any {
         "🔕 **Mute** — quiet an item's stock-change + price pings (restocks still come)",
         "✅/❌ — mark whether the store really had it",
       ].join("\n") },
-      { name: "Commands", inline: false, value: [
-        "`/stock` `/instore` `/search` — look anything up live",
-        "`/watch add|list|remove|target|stores` — watches (+ in-store checks)",
-        "`/hunt list|set|exclude|include|pause|resume` — deal-hunt rules",
-        "`/mute item|word|list|remove` · `/quiet set|off` · `/pause` `/resume`",
-        "`/deals today|best` · `/bag` · `/rewards` · `/status` · `/test`",
-        "`/settings show|export|undo` · `/reset` (factory reset, asks first)",
-      ].join("\n") },
-      { name: "Good to know", inline: false, value: "Posts update themselves when an item sells out, comes back or goes up in price. Changes to watches/hunts restart the monitor (~10 s, nothing lost); mutes, pauses and quiet hours apply instantly. Only you can use the buttons." },
+      { name: "Look things up", inline: false, value: "`/stock` `/instore` `/search` · `/deals today|best` · `/bag` `/rewards` · `/account`" },
+      { name: "Restock watches", inline: false, value: "`/watch add` · `/watch edit` (sizes, name, phone/Discord, channel, auto-cart, stock pings) · `/watch stores` · `/watch target` · `/watch keywords` · `/watch list|remove`" },
+      { name: "Deal hunts", inline: false, value: "`/hunt add` · `/hunt sections` · `/hunt set` (% off, max price, sizes) · `/hunt search` · `/hunt only` · `/hunt exclude|unexclude` · `/hunt alerts` (@everyone + price errors) · `/hunt stores` · `/hunt channel` · `/hunt rename|remove` · `/hunt pause|resume` · `/hunt speed` · `/hunt list`" },
+      { name: "Alerts + channels", inline: false, value: "`/alerts coupons|snapshot|look` · `/channel list|add|remove` · `/mute` · `/quiet` · `/pause` `/resume`" },
+      { name: "Monitor", inline: false, value: "`/status` · `/speed` · `/logs` · `/report` · `/restart` · `/test` · `/shopify …` · `/settings show|export|undo|backups` · `/reset`" },
+      { name: "Good to know", inline: false, value: "Every change applies from the monitor's next check — no restart. Posts update themselves when an item sells out, comes back or goes up in price. Every change keeps a backup (`/settings backups`). Only you can use the buttons. Your A&F sign-in and home location stay in cli.py (never typed into Discord)." },
     ],
   };
 }
@@ -586,6 +594,8 @@ function settingsCmd(s: string): Out {
 // ── Select menus (search results) ────────────────────────────────────────────
 
 export async function onSelect(i: Interaction): Promise<Out> {
+  const managed = await onManageComponent(i);
+  if (managed) return managed;
   const p = decodeId(i.data?.custom_id ?? "");
   if (p?.act === "wst") {
     const picked: string[] = (i.data?.values ?? []).map(String);
@@ -618,6 +628,8 @@ export async function onAutocomplete(i: Interaction): Promise<Out> {
 async function suggest(field: string, q: string): Promise<Array<{ name: string; value: string }>> {
   const ql = q.toLowerCase();
   const match = (n: string) => !q || n.toLowerCase().includes(ql) || scoreName(q, n) >= 0.5;
+  const m = manageSuggest(field, q);
+  if (m) return m;
   if (field === "hunt") return (anfConfig().deals ?? []).filter((h) => match(h.name)).map((h) => ({ name: h.name, value: h.name }));
   if (field === "watch") return anfConfig().watches.filter((w) => match(w.name)).map((w) => ({ name: `${w.name} — ${(w.sizeLabels ?? w.sizes).join(", ") || "all sizes"}`, value: w.productId }));
   if (field === "what") {

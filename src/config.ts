@@ -58,6 +58,13 @@ function validateDeals(anf: AnfConfig): void {
       if (typeof st !== "object" || st === null || !(Number.isFinite(st.radiusMiles) && st.radiusMiles > 0 && st.radiusMiles <= 250)) throw new Error(`${label}: stores.radiusMiles must be 1-250`);
       if (!Array.isArray(st.storeNumbers) || st.storeNumbers.some((n) => !/^\d+$/.test(String(n)))) throw new Error(`${label}: stores.storeNumbers must be a list of A&F store numbers ([] = every store in the radius)`);
     }
+    if (h.priceErrors !== undefined && h.priceErrors !== false) {
+      const pe = h.priceErrors;
+      if (typeof pe !== "object" || pe === null) throw new Error(`${label}: priceErrors must be { percentOff?, under?, ping? } or false`);
+      if (pe.percentOff !== undefined && !(Number.isFinite(pe.percentOff) && pe.percentOff >= 50 && pe.percentOff <= 99)) throw new Error(`${label}: priceErrors.percentOff must be 50-99`);
+      if (pe.under !== undefined && !(Number.isFinite(pe.under) && pe.under >= 0 && pe.under <= 50)) throw new Error(`${label}: priceErrors.under must be $0-50`);
+      if (pe.ping !== undefined && typeof pe.ping !== "boolean") throw new Error(`${label}: priceErrors.ping must be true or false`);
+    }
     if (h.everyone !== undefined) {
       const e = h.everyone;
       if (typeof e !== "object" || e === null) throw new Error(`${label}: everyone must be { percentOff?, drop? }`);

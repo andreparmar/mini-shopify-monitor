@@ -155,6 +155,10 @@ export interface AnfDealHunt {
   // When a deal you were sent sells out online in your size, look at these stores (centred
   // on ANF_STORE_LOCATION, like watches) and post if one has it.
   stores?: AnfStoreWatch;
+  // Possible price errors: at this % off or more (default 85), or under this price (default $3),
+  // or the price halving between two scans to 75%+ off. ping: @everyone for them (default on,
+  // when the hunt has `everyone`). false = never flag price errors (they post as normal deals).
+  priceErrors?: { percentOff?: number; under?: number; ping?: boolean } | false;
   // @everyone in Discord for the big ones (never on the hunt's first scan). Set = on; a
   // possible price error always pings.
   everyone?: {

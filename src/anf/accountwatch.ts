@@ -13,6 +13,7 @@ import { Health, Pacer, jitter, sleep } from "./monitor";
 import { record as journal } from "./journal";
 import { loadState, saveState } from "../state";
 import { sendAnfAccountAlert } from "../notifier";
+import { sharedAccount } from "./hub";
 import type { AnfConfig } from "./types";
 
 const COUPON_EVERY_MS = 55 * 60_000; // coupons change rarely: about hourly
@@ -113,25 +114,29 @@ export function rememberBag(st: AccountWatchState, bag: AnfBagDetails, coupons: 
   }
 }
 
-export async function runAccountWatch(config: AnfConfig, account: AnfAccount): Promise<void> {
-  const labels = config.accountAlerts?.discord ?? [];
-  if (!labels.length) return;
-  const discord = { labels, username: config.discordUsername, avatarUrl: config.discordAvatarUrl };
+// Reads its settings every round (turning it on/off or changing its channel applies live),
+// and idles while it's off. The account is the one shared with auto-cart and the bot.
+export async function runAccountWatch(settings: () => AnfConfig): Promise<void> {
+  const discordNow = () => {
+    const c = settings();
+    return { labels: c.accountAlerts?.discord ?? [], username: c.discordUsername, avatarUrl: c.discordAvatarUrl };
+  };
   const st = loadState<AccountWatchState>(COUPON_STATE_NAME);
   st.coupons ??= {};
   st.couponList ??= [];
   st.bag ??= {};
   st.unlocked ??= {};
   if (st.couponList.length) setActiveCoupons(st.couponList);
-  const range = config.accountAlerts?.intervalRangeMinutes ?? DEFAULT_RANGE_MIN;
-  const pacer = new Pacer(range[0] * 60, range[1] * 60);
+  const rangeNow = () => settings().accountAlerts?.intervalRangeMinutes ?? DEFAULT_RANGE_MIN;
+  let range = rangeNow();
+  let pacer = new Pacer(range[0] * 60, range[1] * 60);
   const health = new Health("account watch");
   let lastCoupons = 0;
-  console.log(`[anf][account-watch] Starting — coupons ~hourly, bag every ${range[0]}–${range[1]} min → Discord ${labels.join(", ")}`);
+  if (discordNow().labels.length) console.log(`[anf][account-watch] Starting — coupons ~hourly, bag every ${range[0]}–${range[1]} min → Discord ${discordNow().labels.join(", ")}`);
 
   const send = async (ev: AccountEvent): Promise<boolean> => {
     try {
-      await sendAnfAccountAlert(ev, discord);
+      await sendAnfAccountAlert(ev, discordNow());
       journal({ t: Date.now(), k: "alert", kind: ev.type, name: "coupon" in ev ? couponLabel(ev.coupon) : ev.line.name, sizes: [] });
       return true;
     } catch (err) {
@@ -142,7 +147,7 @@ export async function runAccountWatch(config: AnfConfig, account: AnfAccount): P
     }
   };
 
-  const tick = async () => {
+  const tick = async (account: AnfAccount) => {
     if (!(await account.isSignedIn().catch(() => false))) {
       console.warn("[anf][account-watch] the saved session is signed out — skipping (the auto-cart check reports this)");
       return;
@@ -189,10 +194,28 @@ export async function runAccountWatch(config: AnfConfig, account: AnfAccount): P
   };
 
   await sleep(jitter(120_000)); // after the restock monitor's own startup checks
+  let warned = false;
   for (;;) {
+    if (!discordNow().labels.length) {
+      await sleep(60_000); // off in the settings: look again in a minute
+      continue;
+    }
+    const r = rangeNow();
+    if (r[0] !== range[0] || r[1] !== range[1]) {
+      range = r;
+      pacer = new Pacer(range[0] * 60, range[1] * 60);
+    }
+    const { account, whyNot } = sharedAccount();
+    if (!account) {
+      if (!warned) console.error(`[anf][account-watch] OFF — ${whyNot} (cli.py → A&F account → Sign in on this Mac → send to Fly)`);
+      warned = true;
+      await sleep(5 * 60_000);
+      continue;
+    }
+    warned = false;
     if (!health.paused("account")) {
       try {
-        await tick();
+        await tick(account);
         await health.ok("account");
       } catch (err) {
         await health.failed("account", err, { reset() {} } as any, "account watch (coupons + bag)");

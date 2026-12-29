@@ -522,9 +522,8 @@ export async function checkDiscordWebhook(webhookUrl: string): Promise<{ ok: tru
 // The bot's own webhook in that channel when the bot is running (so alerts carry buttons),
 // else your original webhook. Same channel, same name and avatar either way.
 export function discordWebhookFor(label: string, env = process.env): string | undefined {
-  const original = env[`DISCORD_WEBHOOK_${label}`];
-  if (!original) return undefined;
-  return (env === process.env ? appHookFor(label) : undefined) ?? original;
+  const app = env === process.env ? appHookFor(label) : undefined; // includes channels the bot made itself
+  return app ?? env[`DISCORD_WEBHOOK_${label}`];
 }
 
 // Sends one payload (+ buttons) to one label, and remembers the post so it can update itself.

@@ -14,6 +14,7 @@ import { matchesKeywords, searchListings, watchForListing, type SearchListing } 
 import { searchStoreStock, type AnfStoreStock } from "./stores";
 import { AnfAccount, AnfLoginRejectedError, decodeSession, readAccountCredentials, readAccountSession, RESYNC_HINT, type AnfSavedSession } from "./account";
 import { lastCheck, latestWatchData, registerAccount, sharedAccount } from "./hub";
+import { hasLiveConfig, liveAnf, liveVersion } from "../liveconfig";
 import { markPosts } from "../discord/posts";
 import { alertButtons } from "../discord/ids";
 import { productMuted } from "../discord/prefs";
@@ -432,8 +433,7 @@ async function startAccount(config: AnfConfig): Promise<{ account: AnfAccount | 
 
 // Startup check of every Discord webhook in use (read-only GET — posts nothing), so a
 // deleted or mistyped webhook is caught now, not when a restock alert fails to go out.
-async function verifyDiscordWebhooks(config: AnfConfig): Promise<void> {
-  const labels = new Set([...config.watches.flatMap((w) => w.discord ?? []), ...(config.report?.discord ?? []), ...(config.deals ?? []).flatMap((h) => h.discord ?? []), ...(config.accountAlerts?.discord ?? [])]);
+async function verifyDiscordWebhooks(labels: string[]): Promise<void> {
   for (const label of labels) {
     const hook = discordWebhookFor(label);
     if (!hook) {
@@ -493,19 +493,28 @@ function stockLinesFor(
 }
 
 function startSnapshotReports(
-  config: AnfConfig,
+  settings: () => AnfConfig,
+  watchList: () => AnfWatch[],
   latest: Map<string, AnfCollection>,
   latestStores: Map<string, { at: number; stores: AnfStoreStock[] }>,
-  onlineRange: [number, number],
-  storeRange: [number, number] | null,
+  onlineRangeOf: () => [number, number],
+  storeRangeOf: () => [number, number] | null,
   account: AnfAccount | null
 ): void {
-  const cfg = config.report!;
   const sent = new Set<string>();
   let pending: { key: string; since: number; account?: string } | null = null;
-  console.log(`[anf][report] snapshots at ${cfg.times.join(", ")} ${cfg.timezone} → Discord ${cfg.discord.join(", ")}`);
+  const first = settings().report;
+  if (first) console.log(`[anf][report] snapshots at ${first.times.join(", ")} ${first.timezone} → Discord ${first.discord.join(", ")}`);
 
   const tick = async () => {
+    const config = settings();
+    const cfg = config.report;
+    if (!cfg) {
+      pending = null;
+      return;
+    }
+    const onlineRange = onlineRangeOf();
+    const storeRange = storeRangeOf();
     const now = new Date();
     const due = dueSlot(now, cfg, sent);
     if (due && (!pending || pending.key !== due)) pending = { key: due, since: Date.now() };
@@ -517,10 +526,10 @@ function startSnapshotReports(
       return;
     }
     // Once per snapshot (not per Discord retry): is the auto-cart session still signed in?
-    if (pending.account === undefined) pending.account = await accountStatusLine(account);
+    if (pending.account === undefined) pending.account = await accountStatusLine(account ?? (config.watches.some((w) => w.autoCart) ? sharedAccount().account : null));
     const embed = buildSnapshotEmbed(
       stats.snapshot(),
-      config.watches.map((w) => stockLinesFor(w, latest.get(w.pdpUrl), latestStores.get(watchKey(w))?.stores)),
+      watchList().map((w) => stockLinesFor(w, latest.get(w.pdpUrl), latestStores.get(watchKey(w))?.stores)),
       { online: `${onlineRange[0]}–${onlineRange[1]}s`, store: storeRange ? `${storeRange[0]}–${storeRange[1]}s` : null },
       Date.now(),
       pending.account
@@ -612,10 +621,10 @@ export function stalledLoops(lastTickDone: Map<string, number>, maxWaitSec: Reco
     .map(([label]) => label);
 }
 
-function startWatchdog(lastTickDone: Map<string, number>, maxWaitSec: Record<string, number>): void {
+function startWatchdog(lastTickDone: Map<string, number>, maxWaitSec: () => Record<string, number>): void {
   const startedAt = Date.now();
   const timer = setInterval(async () => {
-    const stuck = stalledLoops(lastTickDone, maxWaitSec, startedAt).filter((l) => l === "online" || lastTickDone.has(l));
+    const stuck = stalledLoops(lastTickDone, maxWaitSec(), startedAt).filter((l) => l === "online" || lastTickDone.has(l));
     if (!stuck.length) return;
     clearInterval(timer);
     console.error(`[anf][watchdog] ${stuck.join(" + ")} checks stopped completing — restarting the monitor`);
@@ -646,27 +655,79 @@ async function heartbeat(): Promise<void> {
 
 // ── Runner ───────────────────────────────────────────────────────────────────
 
-export async function runAnf(config: AnfConfig): Promise<void> {
+export async function runAnf(initial: AnfConfig): Promise<void> {
+  // The settings right now: every check reads them, so a change from Discord / cli.py applies
+  // on the next check (liveconfig.ts) — no restart.
+  const cfg = (): AnfConfig => (hasLiveConfig() ? liveAnf() : initial);
   // Items the keyword search found earlier (kept on the volume, never in config.json).
   const discovered = loadState<DiscoveredMap>(DISCOVERED_STATE_NAME);
-  // A found item follows its parent watch's CURRENT settings (stores, auto-cart), so changing
-  // them in cli.py applies to items already found, not only to future finds.
-  for (const parent of config.watches.filter((w) => w.keywords)) {
-    for (const saved of discovered[parent.productId]?.watches ?? []) {
-      if (config.watches.some((x) => x.productId === saved.productId)) continue;
-      const { stores: _old, stockChanges: _sc, ...rest } = saved;
-      config.watches.push({
-        ...rest,
-        ...(parent.stores ? { stores: parent.stores } : {}),
-        ...(parent.stockChanges === false ? { stockChanges: false } : {}),
-        autoCart: parent.keywords!.autoCart ?? false,
-      });
+  // A&F sometimes moves a product to another product group: where it went (see relocate).
+  const moved = loadState<Record<string, string>>(MOVED_STATE_NAME);
+  const storeLocation = readStoreLocation();
+
+  // What's being watched, built from the current settings (+ found items + moved groups).
+  let watches: AnfWatch[] = [];
+  let byUrl = new Map<string, AnfWatch[]>();
+  let storeWatches: AnfWatch[] = [];
+  let builtFor = -1;
+  let warnedNoLocation = false;
+  const verified = new Set<string>();
+  const buildWatches = (c: AnfConfig): AnfWatch[] => {
+    const list = c.watches.map((w) => ({ ...w }));
+    // A found item follows its parent watch's CURRENT settings (stores, auto-cart, phone).
+    for (const parent of c.watches.filter((w) => w.keywords)) {
+      for (const saved of discovered[parent.productId]?.watches ?? []) {
+        if (list.some((x) => x.productId === saved.productId)) continue;
+        const { stores: _old, stockChanges: _sc, phone: _ph, ...rest } = saved;
+        list.push({
+          ...rest,
+          ...(parent.stores ? { stores: parent.stores } : {}),
+          ...(parent.stockChanges === false ? { stockChanges: false } : {}),
+          ...(parent.phone === false ? { phone: false } : {}),
+          autoCart: parent.keywords!.autoCart ?? false,
+        });
+      }
     }
-  }
-  journal({
-    t: Date.now(), k: "start",
-    watching: Object.fromEntries(config.watches.flatMap((w) => (w.shortSkus ?? []).map((sku, i) => [sku, `${w.name} ${w.sizeLabels?.[i] ?? ""}`.trim()]))),
-  });
+    for (const w of list) if (moved[w.productId]) w.collectionId = moved[w.productId];
+    return list;
+  };
+  const refresh = (): void => {
+    if (builtFor === liveVersion()) return;
+    const first = builtFor === -1;
+    const before = new Set(watches.map(watchKey));
+    const c = cfg();
+    watches = buildWatches(c);
+    byUrl = new Map();
+    for (const w of watches) byUrl.set(w.pdpUrl, [...(byUrl.get(w.pdpUrl) ?? []), w]);
+    storeWatches = storeLocation ? watches.filter((w) => w.stores) : [];
+    builtFor = liveVersion();
+    if (!storeLocation && watches.some((w) => w.stores) && !warnedNoLocation) {
+      warnedNoLocation = true;
+      console.error("[anf][ERROR] in-store watches configured but ANF_STORE_LOCATION is not set — in-store checks disabled");
+      void safeHealthAlert("A&F in-store checks are OFF", "Some watches have in-store stores, but ANF_STORE_LOCATION isn't set on the server. Re-run the store setup in cli.py and sync to Fly.");
+    }
+    const labels = [...new Set([...watches.flatMap((w) => w.discord ?? []), ...(c.report?.discord ?? []), ...(c.deals ?? []).flatMap((h) => h.discord ?? []), ...(c.accountAlerts?.discord ?? [])])].filter((l) => !verified.has(l));
+    for (const l of labels) verified.add(l);
+    if (labels.length) void verifyDiscordWebhooks(labels);
+    journal({ t: Date.now(), k: first ? "start" : "watch", watching: Object.fromEntries(watches.flatMap((w) => (w.shortSkus ?? []).map((sku, i) => [sku, `${w.name} ${w.sizeLabels?.[i] ?? ""}`.trim()]))) });
+    if (first) {
+      const o = onlineRange();
+      const st = storeRange();
+      console.log(
+        `[anf] Starting — ${watches.length} watch(es): online every ${o[0]}–${o[1]}s` +
+          (storeWatches.length ? `, in-store every ${st[0]}–${st[1]}s near ${storeLocation!.label}` : "") +
+          (c.cacheBust ? ", cache-bust on" : "")
+      );
+      for (const w of watches) console.log(`[anf]   • ${describeWatch(w)}`);
+    } else {
+      const added = watches.filter((w) => !before.has(watchKey(w)));
+      const gone = before.size - (watches.length - added.length);
+      console.log(`[anf] settings changed — now ${watches.length} watch(es)${added.length ? `, added: ${added.map((w) => w.name).join(", ")}` : ""}${gone > 0 ? `, ${gone} removed/changed` : ""}${storeWatches.length ? ` · ${storeWatches.length} with in-store` : ""}`);
+    }
+  };
+  const onlineRange = (): [number, number] => paceRange(cfg().intervalRangeSeconds, cfg().intervalSeconds);
+  const storeRange = (): [number, number] => paceRange(cfg().storeIntervalRangeSeconds, cfg().storeIntervalSeconds ?? DEFAULT_STORE_INTERVAL_S);
+
   const client = new AnfClient(); // one browser-like session shared by both loops
   const state = loadState<AnfStateMap>(STATE_NAME);
   const storeState = loadState<Record<string, StoreQtyMap>>(STORE_STATE_NAME);
@@ -694,39 +755,16 @@ export async function runAnf(config: AnfConfig): Promise<void> {
   // Latest store results per watch — attached to online alerts while fresh.
   const latestStores = new Map<string, { at: number; stores: AnfStoreStock[] }>();
 
-  const storeIntervalS = config.storeIntervalSeconds ?? DEFAULT_STORE_INTERVAL_S;
-  const storeLocation = readStoreLocation();
-  const storeWatches = storeLocation ? config.watches.filter((w) => w.stores) : [];
-  if (!storeLocation && config.watches.some((w) => w.stores)) {
-    console.error("[anf][ERROR] in-store watches configured but ANF_STORE_LOCATION is not set — in-store checks disabled");
-    await safeHealthAlert(
-      "A&F in-store checks are OFF",
-      "Some watches have in-store stores, but ANF_STORE_LOCATION isn't set on the server. Re-run the store setup in cli.py and sync to Fly."
-    );
-  }
-
-  const onlineRange = paceRange(config.intervalRangeSeconds, config.intervalSeconds);
-  const storeRange = paceRange(config.storeIntervalRangeSeconds, storeIntervalS);
-  console.log(
-    `[anf] Starting — ${config.watches.length} watch(es): online every ${onlineRange[0]}–${onlineRange[1]}s` +
-      (storeWatches.length ? `, in-store every ${storeRange[0]}–${storeRange[1]}s near ${storeLocation!.label}` : "") +
-      (config.cacheBust ? ", cache-bust on" : "")
-  );
-  for (const w of config.watches) console.log(`[anf]   • ${describeWatch(w)}`);
-
-  const acct = await startAccount(config);
+  refresh();
+  const acct = await startAccount(cfg());
   registerAccount(acct.account);
-  void verifyDiscordWebhooks(config);
-  if (config.accountAlerts?.discord.length) {
-    // Same account object as auto-cart and the Discord bot (one cookie jar per session — two
-    // copies of one session could step on each other's cookies).
-    const account = acct.account ?? sharedAccount().account;
-    if (account) void runAccountWatch(config, account).catch((err) => console.error("[anf][ERROR] account watch crashed:", err));
-    else console.error("[anf][account-watch] OFF — no A&F session on the server (cli.py → A&F account → Sign in on this Mac → send to Fly)");
-  }
-
-  const byUrl = new Map<string, AnfWatch[]>();
-  for (const w of config.watches) byUrl.set(w.pdpUrl, [...(byUrl.get(w.pdpUrl) ?? []), w]);
+  // Auto-cart turned on later (from Discord) works too: the shared account is made on demand.
+  const cartAccount = (): { account: CartAccount | null; reason: string } => {
+    const a = acct.account ?? sharedAccount().account;
+    return { account: a, reason: a ? "" : acct.reason() === "auto-cart is off for this watch" ? sharedAccount().whyNot : acct.reason() };
+  };
+  // Coupons + bag: always running; it idles while it's off in the settings.
+  void runAccountWatch(cfg).catch((err) => console.error("[anf][ERROR] account watch crashed:", err));
 
   const collectionIdFor = (url: string, watches: AnfWatch[]) =>
     watches.find((w) => w.collectionId)?.collectionId ?? pageMeta.get(url)?.col.collectionId;
@@ -735,8 +773,6 @@ export async function runAnf(config: AnfConfig): Promise<void> {
   // new collection id) — the old group then answers "no such collection" or simply no longer
   // has it. Find the product again through A&F's search and follow it, instead of going blind.
   // Seen live 2026-12-11: Home Alone (64219319) moved 728608 → 718691.
-  const moved = loadState<Record<string, string>>(MOVED_STATE_NAME);
-  for (const w of config.watches) if (moved[w.productId]) w.collectionId = moved[w.productId];
   const lastRelocate = new Map<string, number>(); // productId → last lookup
   const relocate = async (watches: AnfWatch[], url: string): Promise<string | null> => {
     const w = watches[0];
@@ -754,7 +790,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
       }
       if (!found) continue;
       if (found.collectionId === current) return null; // still where we look: nothing to follow
-      for (const x of config.watches) if (x.productId === w.productId) x.collectionId = found.collectionId;
+      for (const x of watches) if (x.productId === w.productId) x.collectionId = found.collectionId;
       moved[w.productId] = found.collectionId;
       saveState(MOVED_STATE_NAME, moved);
       pageMeta.delete(url);
@@ -767,6 +803,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
   };
 
   const onlineTick = async () => {
+    refresh();
     const tickStart = Date.now();
     const ts = new Date(tickStart).toISOString();
 
@@ -825,7 +862,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
             const retry = pageRetry.get(url);
             if (retry && Date.now() < retry.at) throw new AnfBlockedError("product page still challenged (waiting before retrying it)", 403);
             try {
-              const page = await client.getPage(config.cacheBust ? withGridPosition(url) : url);
+              const page = await client.getPage(cfg().cacheBust ? withGridPosition(url) : url);
               const col = parsePdp(page.html);
               pageMeta.set(url, { col, at: Date.now() });
               if (retry) console.log(`[anf][online] product page readable again: ${url}`);
@@ -922,7 +959,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
             console.warn(`[anf][${ts}] ${watch.name} — A&F took it off the site (not in its product group anymore); still checking every round`);
             await safeHealthAlert(
               `A&F took ${watch.name} off the site`,
-              `It's no longer listed (not in its product group, not in search). The monitor keeps checking every ${onlineRange[0]}–${onlineRange[1]}s and alerts the moment it's back${watch.stores ? "; in-store checks continue" : ""}. Nothing to do.`
+              `It's no longer listed (not in its product group, not in search). The monitor keeps checking every ${onlineRange()[0]}–${onlineRange()[1]}s and alerts the moment it's back${watch.stores ? "; in-store checks continue" : ""}. Nothing to do.`
             );
           } else {
             console.log(`[anf][${ts}] online ${watch.name} — not listed on A&F (since ${new Date(since).toISOString().slice(0, 16).replace("T", " ")} UTC) · still watching${cacheNote}`);
@@ -944,13 +981,14 @@ export async function runAnf(config: AnfConfig): Promise<void> {
           let cart: AnfCartResult | undefined;
           if (watch.autoCart) {
             const t0 = Date.now();
-            cart = await autoCart(acct.account, acct.reason(), ev.newlyAvailable, watch.pdpUrl);
+            const ca = cartAccount();
+            cart = await autoCart(ca.account, ca.reason, ev.newlyAvailable, watch.pdpUrl);
             const what = cart.error ?? cart.outcomes.map((o) => `${o.shortSku} ${o.status}${o.status === "failed" ? ` (${o.reason})` : ""}`).join(", ");
             console.log(`[anf][cart] ${watch.name} — ${what} (${Date.now() - t0}ms)`);
           }
           try {
             await sendAnfRestockAlert(
-              ev.colorway, ev.newlyAvailable, ev.firstSighting ? "IN STOCK" : "RESTOCK", "", stores, discordFor(config, watch, collection), cart, watch.phone !== false
+              ev.colorway, ev.newlyAvailable, ev.firstSighting ? "IN STOCK" : "RESTOCK", "", stores, discordFor(cfg(), watch, collection), cart, watch.phone !== false
             );
             journal({
               t: Date.now(), k: "alert", kind: ev.firstSighting ? "IN STOCK" : "RESTOCK", name: watch.name,
@@ -988,7 +1026,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         if (changes.length && watches.some((w) => w.productId === pid && w.stockChanges !== false) && !productMuted(pid)) {
           const colorway = collection.colorways.find((c) => c.productId === pid) ?? colorwayFromWatch(owner);
           try {
-            await sendAnfStockChangeAlert(colorway, changes, own, discordFor(config, owner, collection), owner.phone !== false);
+            await sendAnfStockChangeAlert(colorway, changes, own, discordFor(cfg(), owner, collection), owner.phone !== false);
             journal({ t: Date.now(), k: "alert", kind: "STOCK CHANGE", name: owner.name, sizes: changes.map(describeStockChange) });
           } catch (err) {
             console.error(`[anf][ERROR] stock-change ping failed for ${owner.name} — retrying next check:`, err);
@@ -1011,7 +1049,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         const prev = prices[pid];
         const ev = watchPriceEvent(prev, price, target);
         if (ev) {
-          const d = discordFor(config, owner, collection);
+          const d = discordFor(cfg(), owner, collection);
           const colorway = collection.colorways.find((c) => c.productId === pid) ?? colorwayFromWatch(owner);
           const original = Math.max(...own.map((x) => dollars(x.originalPrice ?? x.price) ?? 0)) || null;
           const mine = own.filter((x) => watches.some((w) => w.productId === pid && watchCovers(x, w)));
@@ -1086,6 +1124,8 @@ export async function runAnf(config: AnfConfig): Promise<void> {
   };
 
   const storeTick = async () => {
+    refresh();
+    if (!storeWatches.length) return;
     const ts = new Date().toISOString();
     // One store query per location, covering every SKU of every watch at that location.
     const groups = new Map<string, AnfWatch[]>();
@@ -1142,7 +1182,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         let alerted = true;
         if (ev.newlyInStore.length > 0) {
           try {
-            await sendAnfRestockAlert(colorway, ev.newlyInStore, "IN STORE", "", ev.watched, discordFor(config, w, latest.get(w.pdpUrl)), undefined, w.phone !== false);
+            await sendAnfRestockAlert(colorway, ev.newlyInStore, "IN STORE", "", ev.watched, discordFor(cfg(), w, latest.get(w.pdpUrl)), undefined, w.phone !== false);
             journal({ t: Date.now(), k: "alert", kind: "IN STORE", name: w.name, sizes: ev.newlyInStore.map((s) => `${s.label} (${s.shortSku})`) });
           } catch (err) {
             alerted = false;
@@ -1162,8 +1202,9 @@ export async function runAnf(config: AnfConfig): Promise<void> {
   };
 
   const lastTickDone = new Map<string, number>();
-  const loop = (tick: () => Promise<void>, range: [number, number], label: string, health: Health) => {
-    const pacer = new Pacer(range[0], range[1]);
+  // Pacing follows the settings too: a changed check speed applies from the next wait.
+  const loop = (tick: () => Promise<void>, range: () => [number, number], label: string, health: Health) => {
+    let pacer = new Pacer(range()[0], range()[1]);
     const run = async () => {
       try {
         await tick();
@@ -1171,6 +1212,8 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         console.error(`[anf][ERROR] ${label} tick crashed:`, err);
       }
       lastTickDone.set(label, Date.now());
+      const r = range();
+      if (r[0] !== pacer.minS || r[1] !== pacer.maxS) pacer = new Pacer(r[0], r[1]);
       const factor = health.nextPaceFactor();
       const wait = Math.round(pacer.nextMs() * factor);
       if (factor > 1) console.log(`[anf][${label}] easing back in after a block — next check in ${Math.round(wait / 1000)}s (×${factor.toFixed(1)} pace)`);
@@ -1179,12 +1222,13 @@ export async function runAnf(config: AnfConfig): Promise<void> {
     return run;
   };
   // Longest legitimate wait = the range max × the post-block slowdown.
-  startWatchdog(lastTickDone, { online: onlineRange[1] * RAMP_START, "in-store": storeRange[1] * RAMP_START });
+  startWatchdog(lastTickDone, () => ({ online: onlineRange()[1] * RAMP_START, "in-store": storeRange()[1] * RAMP_START }));
 
   // ── Keyword search: catch the item if A&F re-lists it as a new product ─────────
   const searchHealth = new Health("keyword search");
   const keywordTick = async () => {
-    for (const parent of config.watches.filter((w) => w.keywords)) {
+    refresh();
+    for (const parent of watches.filter((w) => w.keywords)) {
       const kw = parent.keywords!;
       const key = `search:${parent.productId}`;
       if (searchHealth.paused(key)) continue;
@@ -1199,7 +1243,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
       await searchHealth.ok(key);
       const entry = (discovered[parent.productId] ??= { seen: [], watches: [], initialized: false });
       const matching = results.filter((l) => matchesKeywords(l, kw) && l.productId !== parent.productId);
-      const fresh = matching.filter((l) => !entry.seen.includes(l.productId) && !config.watches.some((w) => w.productId === l.productId));
+      const fresh = matching.filter((l) => !entry.seen.includes(l.productId) && !watches.some((w) => w.productId === l.productId));
       const kidsSkipped = kw.includeKids ? 0 : results.filter((l) => l.kids && matchesKeywords({ ...l, kids: false }, kw)).length;
       console.log(
         `[anf][search] "${kw.search}": ${results.length} results · ${matching.length} match${kidsSkipped ? ` (${kidsSkipped} kids' item(s) skipped)` : ""} · ${fresh.length} new`
@@ -1224,9 +1268,12 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         if (!quietFirstRun && cw && shown.length) {
           let cart: AnfCartResult | undefined;
           const avail = skus.filter((x) => x.available);
-          if (watch.autoCart && avail.length) cart = await autoCart(acct.account, acct.reason(), avail, watch.pdpUrl);
+          if (watch.autoCart && avail.length) {
+            const ca = cartAccount();
+            cart = await autoCart(ca.account, ca.reason, avail, watch.pdpUrl);
+          }
           try {
-            await sendAnfRestockAlert(cw, shown, "NEW LISTING", "", undefined, discordFor(config, watch, col), cart, parent.phone !== false);
+            await sendAnfRestockAlert(cw, shown, "NEW LISTING", "", undefined, discordFor(cfg(), watch, col), cart, parent.phone !== false);
           } catch (err) {
             console.error(`[anf][ERROR] new-listing alert failed for ${l.name}:`, err);
             continue; // not marked seen → the next search retries the alert
@@ -1236,7 +1283,7 @@ export async function runAnf(config: AnfConfig): Promise<void> {
         console.log(`[anf][search] NEW LISTING ${watch.name} (${l.productId}, collection ${l.collectionId}) — now watching ${watch.sizeLabels?.join(", ") || "all sizes"}`);
         entry.seen.push(l.productId);
         entry.watches.push(watch);
-        config.watches.push(watch);
+        watches.push(watch);
         if (watch.stores && storeLocation) storeWatches.push(watch); // in-store from the next store check
         byUrl.set(watch.pdpUrl, [...(byUrl.get(watch.pdpUrl) ?? []), watch]);
         latest.set(watch.pdpUrl, col);
@@ -1254,15 +1301,11 @@ export async function runAnf(config: AnfConfig): Promise<void> {
       saveState(STATE_NAME, state);
     }
   };
-  if (config.watches.some((w) => w.keywords)) {
-    setTimeout(loop(keywordTick, KEYWORD_RANGE, "keyword search", searchHealth), jitter(20_000, 0.5));
-  }
-
+  // Every loop always runs and idles while it has nothing to do — so turning something on
+  // later (a keyword search, in-store checks, snapshots) works without a restart.
+  setTimeout(loop(keywordTick, () => KEYWORD_RANGE, "keyword search", searchHealth), jitter(20_000, 0.5));
   await loop(onlineTick, onlineRange, "online", onlineHealth)();
-  if (storeWatches.length) {
-    // Offset the first store check so the two loops don't fire in lockstep.
-    setTimeout(loop(storeTick, storeRange, "in-store", storeHealth), jitter(15_000, 0.5));
-  }
-
-  if (config.report) startSnapshotReports(config, latest, latestStores, onlineRange, storeWatches.length ? storeRange : null, acct.account);
+  // Offset the first store check so the two loops don't fire in lockstep.
+  setTimeout(loop(storeTick, storeRange, "in-store", storeHealth), jitter(15_000, 0.5));
+  startSnapshotReports(cfg, () => watches, latest, latestStores, onlineRange, () => (storeWatches.length ? storeRange() : null), acct.account);
 }

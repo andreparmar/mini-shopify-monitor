@@ -18,6 +18,8 @@ export interface HookRec {
   guildId: string;
   id: string;
   token: string;
+  managed?: boolean; // a channel added from Discord (/channel add): no DISCORD_WEBHOOK_ secret needed
+  channelName?: string;
 }
 
 interface BotState {
@@ -67,6 +69,19 @@ export async function setupHooks(appId: string, labels: string[], env = process.
   const byChannel = new Map<string, HookRec>(); // reuse one bot webhook per channel
   for (const label of labels) {
     const original = env[`DISCORD_WEBHOOK_${label}`];
+    const saved = st.hooks[label];
+    if (!original && saved?.managed) {
+      // A channel added from Discord: its webhook is the bot's own, kept on the volume.
+      try {
+        await discord(hookUrl(saved), { auth: false });
+        active.set(label, saved);
+        byChannel.set(saved.channelId, saved);
+        ok.push(label);
+      } catch (err) {
+        failed.push([label, `the bot's webhook for #${saved.channelName ?? saved.channelId} is gone (${(err as Error).message.slice(0, 120)}) — add the channel again with /channel add`]);
+      }
+      continue;
+    }
     if (!original) {
       failed.push([label, `DISCORD_WEBHOOK_${label} isn't set`]);
       continue;
@@ -103,6 +118,49 @@ export async function setupHooks(appId: string, labels: string[], env = process.
   }
   saveBotState(st);
   return { ok, failed };
+}
+
+// ── Channels added from Discord ──────────────────────────────────────────────
+
+let appId: string | null = null;
+export function setAppId(id: string): void {
+  appId = id;
+}
+
+export function labelFromName(name: string): string {
+  const l = name.toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40);
+  return l || "CHANNEL";
+}
+
+// The label for a channel: the one already posting there, or a new one (the bot makes its
+// own webhook in that channel). Needs the Manage Webhooks permission there.
+export async function labelForChannel(channelId: string, channelName: string, guildId: string, wanted?: string): Promise<{ label: string; created: boolean }> {
+  const existing = [...active.values()].find((h) => h.channelId === channelId);
+  if (existing && !wanted) return { label: existing.label, created: false };
+  if (!appId) throw new Error("the Discord bot isn't set up yet");
+  let label = labelFromName(wanted || channelName);
+  if (active.has(label) && active.get(label)!.channelId !== channelId) label = `${label}_${channelId.slice(-4)}`;
+  const hooks = await discord<Array<{ id: string; token?: string; application_id?: string | null }>>(`/channels/${channelId}/webhooks`);
+  const mine = hooks.find((w) => w.application_id === appId && w.token);
+  const made = mine ?? (await discord<{ id: string; token: string }>(`/channels/${channelId}/webhooks`, { method: "POST", body: { name: HOOK_NAME } }));
+  const rec: HookRec = { label, channelId, guildId, id: made.id, token: made.token!, managed: true, channelName };
+  const st = loadBotState();
+  st.hooks = { ...(st.hooks ?? {}), [label]: rec };
+  saveBotState(st);
+  active.set(label, rec);
+  return { label, created: true };
+}
+
+// Forgets a channel added from Discord (and deletes the bot's webhook there if nothing else uses it).
+export async function forgetChannel(label: string): Promise<void> {
+  const rec = active.get(label);
+  const st = loadBotState();
+  active.delete(label);
+  if (st.hooks) delete st.hooks[label];
+  saveBotState(st);
+  if (rec?.managed && ![...active.values()].some((h) => h.id === rec.id)) {
+    await discord(`/webhooks/${rec.id}/${rec.token}`, { method: "DELETE", auth: false }).catch(() => undefined);
+  }
 }
 
 // For tests.

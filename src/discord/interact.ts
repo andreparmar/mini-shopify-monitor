@@ -14,6 +14,7 @@ export interface Interaction {
   data?: any;
   guild_id?: string;
   channel_id?: string;
+  channel?: { id: string; name?: string };
   member?: { user: { id: string; username?: string } };
   user?: { id: string; username?: string };
   message?: any;

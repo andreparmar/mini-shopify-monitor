@@ -10,7 +10,8 @@ import { safeHealthAlert } from "../anf/monitor";
 import { onBeforeRestart } from "../settings";
 import type { MonitorConfig } from "../types";
 import { COMMANDS } from "./commands";
-import { guildIds, loadBotState, saveBotState, setupHooks } from "./hooks";
+import { appHookFor, guildIds, loadBotState, saveBotState, setAppId, setupHooks } from "./hooks";
+import { onConfigChange } from "../liveconfig";
 import { flushPosts } from "./posts";
 import { appIdFromToken, botToken, discord } from "./rest";
 import { runtime, startServer } from "./server";
@@ -57,12 +58,14 @@ export async function startDiscordBot(config: MonitorConfig): Promise<void> {
   if (appIdFromToken(token) && appIdFromToken(token) !== app.id) console.warn("[discord] token/app id mismatch — continuing with Discord's answer");
 
   runtime.key = publicKeyFromHex(app.verify_key);
+  setAppId(app.id);
   runtime.allowed = new Set(
     [app.owner?.id, app.team?.owner_user_id, ...(app.team?.members ?? []).map((m) => m.user.id), ...String(process.env.DISCORD_ALLOWED_USER_IDS ?? "").split(/[,\s]+/)].filter((x): x is string => !!x && /^\d+$/.test(x))
   );
 
   // 1. The bot's own webhook per alert channel → buttons.
-  const labels = labelsInUse(config);
+  const savedManaged = Object.values(loadBotState().hooks ?? {}).filter((h) => h.managed).map((h) => h.label);
+  const labels = [...new Set([...labelsInUse(config), ...savedManaged])];
   const hooks = await setupHooks(app.id, labels);
   botStatus.labels = labels.length;
   botStatus.buttons = hooks.ok.length;
@@ -71,6 +74,16 @@ export async function startDiscordBot(config: MonitorConfig): Promise<void> {
     await safeHealthAlert("Discord buttons off for some channels", `${hooks.failed.map(([l, w]) => `${l}: ${w}`).join("\n").slice(0, 900)}\nAlerts there still post, without buttons.`);
   }
   console.log(`[discord] bot "${app.name ?? app.id}" — buttons on in ${hooks.ok.length}/${labels.length} channel(s)${hooks.ok.length ? ` (${hooks.ok.join(", ")})` : ""}`);
+
+  // A channel that starts being used later (a new watch/hunt channel) gets its buttons then.
+  onConfigChange((next) => {
+    const missing = labelsInUse(next).filter((l) => !appHookFor(l));
+    if (!missing.length) return;
+    void setupHooks(app.id, missing).then((r) => {
+      if (r.ok.length) console.log(`[discord] buttons on for new channel(s): ${r.ok.join(", ")}`);
+      for (const [l, why] of r.failed) console.error(`[discord] ${l}: no buttons — ${why}`);
+    });
+  });
 
   // 2. Slash commands in each server the alerts go to (instant), only when they changed.
   const st = loadBotState();

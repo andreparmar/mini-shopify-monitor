@@ -16,7 +16,7 @@ ENV_PATH = os.path.join(REPO_ROOT, ".env")
 #
 # The monitor's live settings are on the Fly volume (the Discord bot edits them there too).
 # load_config() reads the server's copy (and refreshes the local mirror); save_config() sends
-# the change straight to the server, which validates it and restarts ~10 s to apply. The
+# the change straight to the server, which validates it and applies it live. The
 # local config.json is a gitignored mirror — it never goes to the public repo.
 # If the server can't be reached, the change is kept here and sent with the next save/Deploy.
 
@@ -26,7 +26,7 @@ import urllib.error
 import urllib.request
 
 PENDING_PATH = os.path.join(REPO_ROOT, ".config-unsent")
-_server = {"at": 0.0, "config": None, "rev": None, "error": None}
+_server = {"at": 0.0, "config": None, "rev": None, "error": None, "botLabels": []}
 _revs = {}  # id(config dict) → the server revision it was loaded from
 CACHE_S = 20
 
@@ -60,6 +60,10 @@ def _write_mirror(config):
 def settings_pending():
     return os.path.exists(PENDING_PATH)
 
+def bot_labels():
+    """Channels the Discord bot set up itself (no DISCORD_WEBHOOK_ secret needed)."""
+    return set(_server.get("botLabels") or [])
+
 def server_settings_error():
     return _server["error"]
 
@@ -70,7 +74,7 @@ def load_config(fresh=False):
             try:
                 status, body = _admin("GET")
                 if status == 200 and isinstance(body.get("config"), dict):
-                    _server.update(at=time.time(), config=body["config"], rev=body.get("rev"), error=None)
+                    _server.update(at=time.time(), config=body["config"], rev=body.get("rev"), error=None, botLabels=body.get("botLabels") or [])
                     _write_mirror(body["config"])
                 else:
                     _server.update(at=time.time(), error=body.get("error") or f"HTTP {status}")
@@ -84,7 +88,7 @@ def load_config(fresh=False):
         return json.load(f)
 
 def save_config(config, quiet=False):
-    """Saves to the server (validated there; it restarts ~10 s to apply). Falls back to this Mac."""
+    """Saves to the server (validated there, applied live). Falls back to this Mac."""
     config.pop("__rev__", None)
     _write_mirror(config)
     if not admin_token():
@@ -105,7 +109,7 @@ def save_config(config, quiet=False):
         if os.path.exists(PENDING_PATH):
             os.remove(PENDING_PATH)
         if not quiet:
-            ui.ok("Saved on the server — the monitor restarts in ~10 s to apply it")
+            ui.ok("Saved on the server — the monitor uses it from its next check (no restart)")
         return True
     if status == 409:
         _server.update(config=None, at=0)

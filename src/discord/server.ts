@@ -12,6 +12,7 @@ import { onButton, onModal } from "./actions";
 import { onAutocomplete, onCommand, onSelect } from "./commands";
 import { EPHEMERAL, T, finish, followup, problem, userOf, type Interaction, type Out } from "./interact";
 import { verifyDiscordRequest } from "./verify";
+import { activeHooks } from "./hooks";
 
 const MAX_BODY = 1024 * 1024;
 
@@ -118,7 +119,7 @@ async function admin(req: http.IncomingMessage, res: http.ServerResponse): Promi
   }
   if (req.method === "GET") {
     const text = readSettingsText();
-    return send(res, 200, { rev: settingsRev(text), config: JSON.parse(text) });
+    return send(res, 200, { rev: settingsRev(text), config: JSON.parse(text), botLabels: activeHooks().filter((h) => h.managed).map((h) => h.label) });
   }
   if (req.method === "PUT") {
     let body: { rev?: string; config?: MonitorConfig };
@@ -130,7 +131,7 @@ async function admin(req: http.IncomingMessage, res: http.ServerResponse): Promi
     if (!body.config || typeof body.config !== "object") return send(res, 400, { error: "send { rev, config }" });
     try {
       const { rev } = writeSettings(body.config, { expectRev: body.rev, reason: "saved from cli.py" });
-      return send(res, 200, { rev, restarting: true });
+      return send(res, 200, { rev, applied: "live" });
     } catch (err) {
       if (err instanceof SettingsConflictError) return send(res, 409, { error: err.message, rev: settingsRev(readSettingsText()) });
       return send(res, 400, { error: (err as Error).message });

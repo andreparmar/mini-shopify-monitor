@@ -2,18 +2,17 @@
 // both change the monitor's settings here.
 //
 // Every edit is: read the file fresh → change a copy → run the SAME validation the monitor
-// runs at startup → write it atomically (old file kept as config.prev.json) → restart the
-// monitor a few seconds later so every loop picks the new settings up cleanly. Saved stock /
-// deal state lives on the volume, so a restart loses nothing. Edits that land close together
-// share one restart.
+// runs at startup → write it atomically (old file kept as config.prev.json) → hand the
+// validated settings to the running monitor (liveconfig.ts). Every loop reads them at the
+// start of its next check: no restart, no gap in checking.
 //
-// Things that change often and need no restart (mutes, pauses, quiet hours) are NOT here —
-// they live in the bot's prefs (src/discord/prefs.ts) and apply instantly.
+// Mutes, pauses and quiet hours live in the bot's prefs (src/discord/prefs.ts).
 
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import { liveConfigPath, validateConfig } from "./config";
+import { hasLiveConfig, setLiveConfig } from "./liveconfig";
 import type { MonitorConfig } from "./types";
 
 const RESTART_DEBOUNCE_MS = 6_000;
@@ -53,7 +52,7 @@ export function writeSettings(config: MonitorConfig, opts: { expectRev?: string;
   fs.writeFileSync(tmp, text, "utf-8");
   fs.renameSync(tmp, file);
   console.log(`[settings] saved: ${opts.reason}`);
-  scheduleRestart(opts.reason);
+  applyLive(config, opts.reason);
   return { rev: settingsRev(text) };
 }
 
@@ -88,7 +87,21 @@ export function factoryResetSettings(templatePath = TEMPLATE_PATH, now = new Dat
   return { backup: path.basename(backup) };
 }
 
-// ── Apply = restart ───────────────────────────────────────────────────────────
+// The running monitor picks it up on its next check. (Outside a running monitor — scripts,
+// tests — there's nothing to apply to.)
+function applyLive(config: MonitorConfig, reason: string): void {
+  if (!hasLiveConfig()) return;
+  try {
+    setLiveConfig(validateConfig(JSON.parse(JSON.stringify(config))));
+    console.log(`[settings] applied live: ${reason}`);
+  } catch (err) {
+    // Can't happen after checkSettings — but if it ever does, a clean restart is the safe way.
+    console.error(`[settings] live apply failed (${(err as Error).message}) — restarting to apply`);
+    scheduleRestart(reason);
+  }
+}
+
+// ── Restart (only when asked: /restart, or the fallback above) ───────────────────────────────────────────────────────────
 
 let restartTimer: NodeJS.Timeout | null = null;
 let firstRequest = 0;
